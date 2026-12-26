@@ -48,6 +48,7 @@ READ_FUNCTIONAL = 0
 # Default optimization flags
 #SOLVER = GMRES
 SOLVER = IFAM
+#SOLVER = KPM     # Chebyshev kernel polynomial method: writes <fam_output_filename>.kpm moments
 IFORT_OPT = -O3
 
 # Library (L) and header/mod files (I)

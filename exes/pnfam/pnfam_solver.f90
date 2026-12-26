@@ -50,6 +50,10 @@ module pnfam_solver
    ! LANCZOS/DOS solver performs matvecs with the matrix of the linear response eq,
    ! which requires access to multiplications with (EP+En-omega) and (Ep+En+omega).
    ! So, need Greens_sign = 1 and Greens_power = 1 
+   !
+   ! KPM solver (Chebyshev kernel polynomial method, Bjelcic et al., CPC 280 (2022)
+   ! 108477) needs the bare QRPA matrix [A B; B* A*], i.e. Greens_sign = 1,
+   ! Greens_power = 1 and omega = 0 (omega is forced to zero in init_pnfam_solver).
    !---------------------------------------------------------------------------
 #ifdef IFAM
    integer, parameter :: Greens_sign = -1
@@ -57,7 +61,7 @@ module pnfam_solver
    integer, parameter :: Greens_sign = 1
 #endif
 
-#if defined(LANCZOS) || defined(DOS)
+#if defined(LANCZOS) || defined(DOS) || defined(KPM)
    integer, parameter :: Greens_power = 1
 #else
    integer, parameter :: Greens_power = -1
@@ -78,6 +82,9 @@ module pnfam_solver
    type(bigblockmatrix), private :: temp_re, temp_im
    type(bigblockmatrix), private :: Init_re, Init_im
    type(bigblockmatrix), private :: Out_re, Out_im
+
+   ! Range of unperturbed 2QP energies (set in init_pnfam_solver)
+   real(dp), private :: e2qp_min = 0, e2qp_max = 0
 
 contains
    !---------------------------------------------------------------------------
@@ -142,6 +149,9 @@ contains
 #elif defined(LANCZOS)
       write(st,'(30x,a)') 'CALLING LANCZOS'; call writelog(st)
       call lanczos
+#elif defined(KPM)
+      write(st,'(30x,a)') 'CALLING KPM'; call writelog(st)
+      call kpm
 #endif
       write(st,'(1x,72("-"))'); call writelog(st)
 
@@ -2041,6 +2051,362 @@ contains
 
 
    !---------------------------------------------------------------------------
+   ! Chebyshev kernel polynomial method (KPM) for the QRPA response function.
+   ! A. Bjelcic, T. Niksic, Z. Drmac, Comput. Phys. Commun. 280 (2022) 108477
+   ! (Algorithm 1).
+   !
+   ! With H = [A B; B* A*] (the bare QRPA matrix, omega = 0) and
+   ! M = sigma_z H / Omega_b, the moments
+   !    mu_n = 1/(1+delta_n0) F^dagger T_n(M) sigma_z F ,   F = [F20; F02]
+   ! determine the response on (-Omega_b, +Omega_b),
+   !    dB/dw = 2/(pi sqrt(Omega_b^2-w^2)) sum_n g_n mu_n T_n(w/Omega_b),
+   ! and the FAM strength S(z) = F^dagger [X(z);Y(z)] at any complex z
+   ! (see kpm_green_sum). max_iter matvecs give mu_0 ... mu_{2*max_iter}.
+   !
+   ! Vectors are complex arrays v(1:2*nxy) = [X; Y] in the stored-sign
+   ! convention of the other solvers (m12 -> X, m21 -> Y), so that
+   ! S = sum(F20*X) + sum(F02*Y) is exactly what contract_bbm computes.
+   !
+   ! Before the recursion the routine
+   !  1. checks that the matvec is Hermitian, <u|Hv> = <Hu|v>, for random u, v;
+   !  2. runs a short Lanczos on H. Its smallest Ritz value tests positive
+   !     definiteness (a negative value proves the QRPA is unstable), and its
+   !     largest Ritz value estimates lambda_max(H) >= Omega_max, which sets
+   !     Omega_b unless the namelist value kpm_omega_b > 0.
+   ! The moments are written to <fam_output_filename>.kpm (or pnfam_kpm.dat)
+   ! for post-processing with kpm_tools.py.
+   !
+   ! Valid only for even-even, zero-temperature HFB states (no P/Q blocks)
+   ! with a positive-definite QRPA matrix (no imaginary QRPA frequencies).
+   !---------------------------------------------------------------------------
+   subroutine kpm
+      use pnfam_constants, only : pi, get_timer
+      use pnfam_broyden, only : si
+      implicit none
+
+      integer,  parameter :: n_lanczos = 40          ! Lanczos steps for the spectral bounds
+      real(dp), parameter :: omega_b_margin = 1.05_dp! Omega_b = margin * estimated Omega_max
+      real(dp), parameter :: blowup = 1.0d4          ! Divergence threshold on |alpha_n|/|alpha_0|
+
+      integer :: nxy, nvec, nit, n, ndone, nmom, ng, ix, lu, ios, info, nl, i, nprint
+      complex(dp), allocatable :: fvec(:), a_old(:), a_new(:), a_tmp(:), w(:)
+      complex(dp), allocatable :: u(:), v(:), hu(:), hv(:), gvec(:,:)
+      real(dp),    allocatable :: mu(:), mug(:,:), rr(:), ri(:), ld(:), le(:)
+      real(dp) :: omega_b, lam_min, lam_max, herm_err, rayleigh, norm0, nrm, beta, alph
+      real(dp) :: imag_rel, rabs, zdum(1,1), wdum(1)
+      real(dp) :: time0, time1
+      complex(dp) :: c1, c2, z, sz
+      character(len=256) :: fn
+      logical :: diverged
+
+      nxy  = size(f%mat%elem)
+      nvec = 2*nxy
+      nit  = max_iter
+      iter_conv = -1
+      si = 1
+      time0 = get_timer()
+
+      if (use_diagonal_blocks) call abort(' KPM: only for even-even, zero-temperature HFB (no P/Q blocks)')
+      if (nit < 1) call abort(' KPM: max_iter (number of Chebyshev matvecs) must be >= 1')
+
+      ng = 0
+      if (allocated(g)) ng = size(g)
+
+      allocate(fvec(nvec), a_old(nvec), a_new(nvec), a_tmp(nvec), w(nvec))
+      allocate(mu(0:2*nit), mug(0:nit, max(ng,1)), gvec(nvec, max(ng,1)))
+      mu = 0; mug = 0; gvec = 0
+
+      ! External field(s) as vectors [F20; F02] (real)
+      fvec(1:nxy)      = cmplx(Fqp%m12%elem, 0.0_dp, dp)
+      fvec(nxy+1:nvec) = cmplx(Fqp%m21%elem, 0.0_dp, dp)
+      do ix = 1, ng
+         gvec(1:nxy, ix)      = cmplx(Gqp(ix)%m12%elem, 0.0_dp, dp)
+         gvec(nxy+1:nvec, ix) = cmplx(Gqp(ix)%m21%elem, 0.0_dp, dp)
+      end do
+
+      write(st,'(1x,a,i12)') 'KPM: vector length 2*nxy =', nvec; call writelog(st)
+
+      !------------------------------------------------------------------------
+      ! 1. Hermiticity test of the matvec with random complex vectors
+      !------------------------------------------------------------------------
+      allocate(u(nvec), v(nvec), hu(nvec), hv(nvec), rr(nvec), ri(nvec))
+      call random_number(rr); call random_number(ri); u = cmplx(rr-0.5_dp, ri-0.5_dp, dp)
+      call random_number(rr); call random_number(ri); v = cmplx(rr-0.5_dp, ri-0.5_dp, dp)
+      call apply_h(u, hu)
+      call apply_h(v, hv)
+      c1 = dot_product(u, hv)        ! <u|Hv>
+      c2 = dot_product(hu, v)        ! <Hu|v>
+      herm_err = abs(c1-c2)/max(abs(c1), abs(c2), tiny(1.0_dp))
+      rayleigh = real(dot_product(u, hu), dp)/real(dot_product(u, u), dp)
+      write(st,'(1x,a,es12.4)') 'KPM: Hermiticity test |<u|Hv>-<Hu|v>|/|<u|Hv>| =', herm_err; call writelog(st)
+      write(st,'(1x,a,es12.4,a,es12.4)') 'KPM: Im<u|Hu>/Re<u|Hu> =', &
+         aimag(dot_product(u, hu))/real(dot_product(u, hu), dp), ',  Rayleigh quotient =', rayleigh
+      call writelog(st)
+      if (herm_err > 1.0d-8) then
+         call writelog(' KPM: WARNING: matvec is not Hermitian to 1e-8; check sign conventions before trusting results.')
+      end if
+
+      !------------------------------------------------------------------------
+      ! 2. Short Lanczos on H (Hermitian) for lambda_min(H), lambda_max(H)
+      !------------------------------------------------------------------------
+      nl = min(n_lanczos, nvec)
+      allocate(ld(nl), le(max(nl,1)))
+      ld = 0; le = 0
+      a_old = 0
+      a_new = u/vnorm(u)
+      beta = 0
+      do i = 1, nl
+         call apply_h(a_new, w)
+         alph = real(dot_product(a_new, w), dp)
+         ld(i) = alph
+         w = w - alph*a_new - beta*a_old
+         beta = vnorm(w)
+         if (i == nl) exit
+         if (beta <= 1.0d-12*max(abs(alph), 1.0_dp)) then
+            nl = i; exit
+         end if
+         le(i) = beta
+         a_old = a_new
+         a_new = w/beta
+      end do
+      call dstev('N', nl, ld, le, zdum, 1, wdum, info)
+      if (info /= 0) call abort(' KPM: dstev failed in Lanczos bound estimate')
+      lam_min = minval(ld(1:nl)); lam_max = maxval(ld(1:nl))
+      deallocate(u, v, hu, hv, rr, ri, ld, le)
+
+      write(st,'(1x,a,i4,a,f14.4,a,f14.4)') 'KPM: Lanczos (', nl, ' steps) on H: lambda_min ~', lam_min, &
+         ',  lambda_max ~', lam_max; call writelog(st)
+      write(st,'(1x,a,f14.4)') 'KPM: free-response max 2QP energy   =', e2qp_max; call writelog(st)
+      if (lam_min <= 0) then
+         call writelog(' KPM: WARNING: H is not positive definite (lambda_min <= 0). The QRPA has')
+         call writelog(' KPM:          zero/imaginary frequencies and the Chebyshev recursion will diverge.')
+      end if
+
+      if (kpm_omega_b > 0) then
+         omega_b = kpm_omega_b
+         write(st,'(1x,a,f14.4,a)') 'KPM: Omega_b =', omega_b, ' MeV (from namelist kpm_omega_b)'; call writelog(st)
+         if (omega_b < e2qp_max) then
+            call writelog(' KPM: WARNING: kpm_omega_b is below the max unperturbed 2QP energy; expect divergence.')
+         end if
+      else
+         omega_b = omega_b_margin*max(lam_max, e2qp_max)
+         write(st,'(1x,a,f14.4,a)') 'KPM: Omega_b =', omega_b, ' MeV (1.05 * max(lambda_max, max 2QP energy))'
+         call writelog(st)
+      end if
+      write(st,'(1x,a,i8,a,i8,a)') 'KPM: ', nit, ' Chebyshev matvecs -> moments mu_0 ... mu_', 2*nit, &
+         ' (max_iter sets the number of matvecs)'; call writelog(st)
+      write(st,'(1x,a,f12.5,a)') 'KPM: Lorentz-kernel width for lambda=1.5: gamma_KPM ~', &
+         omega_b*1.5_dp/(2*nit+1), ' MeV'; call writelog(st)
+
+      !------------------------------------------------------------------------
+      ! 3. Chebyshev recursion (Algorithm 1 of Bjelcic et al.)
+      !------------------------------------------------------------------------
+      write(st,'(1x,72("-"))'); call writelog(st)
+      write(st,'(1x,a8,2a22,a12)') 'n', 'mu_{2n}', '|alpha_n|/|alpha_0|', 'Time'; call writelog(st)
+      write(st,'(1x,72("-"))'); call writelog(st)
+
+      ! alpha_0 = sigma_z F
+      a_old = fvec
+      call sigz(a_old)
+      mu(0) = 0.5_dp*real(dot_product(fvec, a_old), dp)
+      do ix = 1, ng
+         mug(0, ix) = 0.5_dp*real(dot_product(gvec(:,ix), a_old), dp)
+      end do
+      ! alpha_1 = M alpha_0
+      call apply_h(a_old, w); call sigz(w)
+      a_new = w/omega_b
+      mu(1) = real(dot_product(fvec, a_new), dp)
+      norm0 = max(vnorm(a_old), vnorm(a_new), tiny(1.0_dp))
+
+      imag_rel = 0
+      diverged = .false.
+      ndone = 0
+      nprint = max(1, nit/20)
+      time1 = get_timer()
+      do n = 1, nit
+         ! Here a_new = alpha_n and a_old = alpha_{n-1}
+         do ix = 1, ng
+            mug(n, ix) = real(dot_product(gvec(:,ix), a_new), dp)
+         end do
+         w = a_new
+         call sigz(w)
+         c1 = dot_product(a_old, w)      ! <alpha_{n-1}|sigma_z|alpha_n>
+         c2 = dot_product(a_new, w)      ! <alpha_n|sigma_z|alpha_n>
+         mu(2*n-1) = 2*real(c1, dp) - mu(1)
+         mu(2*n)   = 2*real(c2, dp) - 2*mu(0)
+         imag_rel = max(imag_rel, abs(aimag(c1))/max(abs(c1),tiny(1.0_dp)), &
+                                  abs(aimag(c2))/max(abs(c2),tiny(1.0_dp)))
+         ndone = n
+
+         nrm = vnorm(a_new)/norm0
+         if (mod(n, nprint) == 0 .or. n == nit) then
+            write(st,'(1x,i8,2es22.12,f12.3)') n, mu(2*n), nrm, get_timer()-time1; call writelog(st)
+         end if
+         if (nrm > blowup) then
+            diverged = .true.
+            write(st,'(1x,a,i8,a)') 'KPM: recursion diverged at n =', n, &
+               ' (Omega_b too small, or the QRPA matrix is not positive definite)'
+            call writelog(st)
+            exit
+         end if
+
+         if (n < nit) then
+            ! alpha_{n+1} = 2 M alpha_n - alpha_{n-1}
+            call apply_h(a_new, w); call sigz(w)
+            a_tmp = a_new
+            a_new = (2.0_dp/omega_b)*w - a_old
+            a_old = a_tmp
+         end if
+      end do
+      nmom = 2*ndone
+      write(st,'(1x,72("-"))'); call writelog(st)
+      write(st,'(1x,a,es12.4)') 'KPM: max relative imaginary part of moment inner products =', imag_rel
+      call writelog(st)
+
+      !------------------------------------------------------------------------
+      ! 4. Strength at the namelist energy, for direct comparison with FAM
+      !    (exact Green's-function expansion, no kernel: converges like |r|^n)
+      !------------------------------------------------------------------------
+      z = cmplx(real_eqrpa, imag_eqrpa, dp)
+      sz = kpm_green_sum(mu(0:nmom), omega_b, z, rabs)
+      re_str(1) = -real(sz, dp)/pi
+      im_str(1) = -aimag(sz)/pi
+      do ix = 1, ng
+         sz = kpm_green_sum(mug(0:ndone, ix), omega_b, z)
+         re_str(1+ix) = -real(sz, dp)/pi
+         im_str(1+ix) = -aimag(sz)/pi
+      end do
+      write(st,'(1x,a,es12.4)') 'KPM: truncation factor |r|^(n_moments) at the namelist energy =', rabs**(nmom+1)
+      call writelog(st)
+      if (rabs**(nmom+1) > 1.0d-6) then
+         call writelog(' KPM: (the strength at this energy is NOT converged in the number of moments;')
+         call writelog(' KPM:  increase max_iter or imag_eqrpa to compare with a FAM point)')
+      end if
+
+      !------------------------------------------------------------------------
+      ! 5. Write the moments
+      !------------------------------------------------------------------------
+      if (trim(fam_output_filename) /= "") then
+         fn = trim(fam_output_filename)//'.kpm'
+      else
+         fn = 'pnfam_kpm.dat'
+      end if
+      open(newunit=lu, file=trim(fn), status='replace', action='write', iostat=ios)
+      if (ios /= 0) call abort(' KPM: could not open moments file '//trim(fn))
+      write(lu,'(a)') '# pnFAM Chebyshev KPM moments (Bjelcic, Niksic, Drmac, CPC 280 (2022) 108477)'
+      write(lu,'(a)') '# mu_n = 1/(1+delta_n0) F^+ T_n(sigma_z H/omega_b) sigma_z F'
+      write(lu,'(a)') '# dB/dw = 2/(pi*sqrt(omega_b^2-w^2)) * sum_n g_n mu_n T_n(w/omega_b)'
+      write(lu,'(a,a)')        '# operator = ', trim(f%label)
+      write(lu,'(a,i4)')       '# k = ', f%k
+      write(lu,'(a,a)')        '# beta_type = ', beta_type
+      write(lu,'(a,es24.16)')  '# omega_b = ', omega_b
+      write(lu,'(a,i10)')      '# n_matvec = ', nit
+      write(lu,'(a,i10)')      '# max_moment = ', nmom
+      write(lu,'(a,i10)')      '# max_moment_xterm = ', ndone
+      write(lu,'(a,es24.16)')  '# e2qp_min = ', e2qp_min
+      write(lu,'(a,es24.16)')  '# e2qp_max = ', e2qp_max
+      write(lu,'(a,es24.16)')  '# lanczos_lambda_min = ', lam_min
+      write(lu,'(a,es24.16)')  '# lanczos_lambda_max = ', lam_max
+      write(lu,'(a,es24.16)')  '# hermiticity_err = ', herm_err
+      write(lu,'(a,es24.16)')  '# quench_residual_int = ', quench_residual_int
+      write(lu,'(a,l1)')       '# diverged = ', diverged
+      write(lu,'(a)',advance='no') '# xterms ='
+      do ix = 1, ng
+         write(lu,'(1x,a)',advance='no') trim(g(ix)%label)
+      end do
+      write(lu,'(a)') ''
+      write(lu,'(a)') '# columns: n  mu_n(F)  [mu_n(xterm_i) for n <= max_moment_xterm, else nan]'
+      do n = 0, nmom
+         write(lu,'(i8,es26.16)',advance='no') n, mu(n)
+         do ix = 1, ng
+            if (n <= ndone) then
+               write(lu,'(es26.16)',advance='no') mug(n, ix)
+            else
+               write(lu,'(a26)',advance='no') 'nan'
+            end if
+         end do
+         write(lu,'(a)') ''
+      end do
+      close(lu)
+      write(st,'(1x,a,a)') 'KPM: moments written to ', trim(fn); call writelog(st)
+
+      if (.not. diverged) then
+         iter_conv = nit
+         si = 0
+      end if
+      write(st,'(1x,a,es12.3,a)') 'Total CPU time = ', (get_timer()-time0)/60.0_dp, ' minutes'; call writelog(st)
+      call writelog("")
+
+      deallocate(fvec, a_old, a_new, a_tmp, w, mu, mug, gvec)
+
+   contains
+
+      ! vout = H vin, with H = [A B; B* A*] (pnFAM matvec at omega = 0)
+      subroutine apply_h(vin, vout)
+         implicit none
+         complex(dp), intent(in)  :: vin(:)
+         complex(dp), intent(out) :: vout(:)
+         integer :: k
+         do k = 1, nxy
+            dRqp_re%m12%elem(k) = real(vin(k), dp)
+            dRqp_im%m12%elem(k) = aimag(vin(k))
+            dRqp_re%m21%elem(k) = real(vin(nxy+k), dp)
+            dRqp_im%m21%elem(k) = aimag(vin(nxy+k))
+         end do
+         call matvec(dRqp_re, dRqp_im, temp_re, temp_im)
+         do k = 1, nxy
+            vout(k)     = cmplx(temp_re%m12%elem(k), temp_im%m12%elem(k), dp)
+            vout(nxy+k) = cmplx(temp_re%m21%elem(k), temp_im%m21%elem(k), dp)
+         end do
+      end subroutine apply_h
+
+      ! vv <- sigma_z vv
+      subroutine sigz(vv)
+         implicit none
+         complex(dp), intent(inout) :: vv(:)
+         vv(nxy+1:2*nxy) = -vv(nxy+1:2*nxy)
+      end subroutine sigz
+
+      function vnorm(vv) result(r)
+         implicit none
+         complex(dp), intent(in) :: vv(:)
+         real(dp) :: r
+         r = sqrt(real(dot_product(vv, vv), dp))
+      end function vnorm
+
+   end subroutine kpm
+
+   !---------------------------------------------------------------------------
+   ! FAM strength S(z) = F^dagger [X(z);Y(z)] from Chebyshev moments mu_n
+   ! (no kernel), for complex z off the real axis:
+   !    S(z) = 2/(Omega_b s) sum_n mu_n r^n,
+   ! zeta = z/Omega_b, r = zeta -/+ sqrt(zeta^2-1) with |r| < 1, s = (1/r - r)/2.
+   ! Follows from 1/(t-zeta) = -(1/s)[1 + 2 sum_{n>=1} r^n T_n(t)].
+   ! The truncation error decays like |r|^n; optionally return |r|.
+   !---------------------------------------------------------------------------
+   function kpm_green_sum(mu, omega_b, z, rabs) result(s)
+      implicit none
+      real(dp), intent(in) :: mu(0:), omega_b
+      complex(dp), intent(in) :: z
+      real(dp), intent(out), optional :: rabs
+      complex(dp) :: s, zeta, sq, r, rn, acc, ss
+      integer :: n
+
+      zeta = z/omega_b
+      sq = sqrt(zeta*zeta - 1.0_dp)
+      r = zeta - sq
+      if (abs(zeta + sq) < abs(r)) r = zeta + sq
+      ss = 0.5_dp*(1.0_dp/r - r)
+      acc = 0; rn = 1
+      do n = 0, ubound(mu, 1)
+         acc = acc + mu(n)*rn
+         rn = rn*r
+      end do
+      s = 2.0_dp/(omega_b*ss)*acc
+      if (present(rabs)) rabs = abs(r)
+   end function kpm_green_sum
+
+   !---------------------------------------------------------------------------
    ! Allocates and initializes the data structures used by pnfam_solve.
    !---------------------------------------------------------------------------
    subroutine init_pnfam_solver
@@ -2052,6 +2418,8 @@ contains
 
       integer :: ixterm, i
       logical :: a11,a12,a21,a22
+      real(dp) :: w_re, w_im
+      type(blockmatrix) :: e2qp
 
       !---------------------------------------------------------------------------
       ! General initializations
@@ -2242,32 +2610,38 @@ contains
       ! Calculate 2QP quantities
       !---------------------------------------------------------------------------
       ! Greens function: -1/(E1 +/- E2 +/- (re(eqrpa)+im(eqrpa)*i))
+      ! The KPM solver works with the bare QRPA matrix, so omega is set to zero there.
+#ifdef KPM
+      w_re = 0.0_dp; w_im = 0.0_dp
+#else
+      w_re = real_eqrpa; w_im = imag_eqrpa
+#endif
       ! Calculate the 2QP matrix elements M_{ij} = a*( b*f1_i + c*f2_j + e )**d
       
       ! DMR
       ! Changed the first value to take on Greens_sign value, which is set by preprocessor conditionals
       !
       if (bminus) then
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., Ep,En,Greens_re%m12)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,Ep,En,Greens_im%m12)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., Ep,En,Greens_re%m21)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,Ep,En,Greens_im%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-w_re,-w_im,.true., Ep,En,Greens_re%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-w_re,-w_im,.false.,Ep,En,Greens_im%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+w_re,+w_im,.true., Ep,En,Greens_re%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+w_re,+w_im,.false.,Ep,En,Greens_im%m21)
          if (use_diagonal_blocks) then
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., Ep,En,Greens_re%m11)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,Ep,En,Greens_im%m11)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., Ep,En,Greens_re%m22)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,Ep,En,Greens_im%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-w_re,-w_im,.true., Ep,En,Greens_re%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-w_re,-w_im,.false.,Ep,En,Greens_im%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+w_re,+w_im,.true., Ep,En,Greens_re%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+w_re,+w_im,.false.,Ep,En,Greens_im%m22)
          end if
       else
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m12)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m12)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m21)
-         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-w_re,-w_im,.true., En,Ep,Greens_re%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-w_re,-w_im,.false.,En,Ep,Greens_im%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+w_re,+w_im,.true., En,Ep,Greens_re%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+w_re,+w_im,.false.,En,Ep,Greens_im%m21)
          if (use_diagonal_blocks) then
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m11)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m11)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m22)
-         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-w_re,-w_im,.true., En,Ep,Greens_re%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-w_re,-w_im,.false.,En,Ep,Greens_im%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+w_re,+w_im,.true., En,Ep,Greens_re%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+w_re,+w_im,.false.,En,Ep,Greens_im%m22)
          end if
       end if
 
@@ -2286,6 +2660,27 @@ contains
             call matrix_2qp(+1,-1,+1,+1, 0.0_dp,0.0_dp, .true., qp_fn,qp_fp, T%m22)
          end if
       end if
+
+      !---------------------------------------------------------------------------
+      ! Range of unperturbed 2QP energies E1+E2 in the blocks allowed by the
+      ! operator (lowest-order estimate of the QRPA spectrum, used to choose the
+      ! KPM bounding frequency Omega_b; see Bjelcic et al. CPC 280 (2022) Eq. 75)
+      !---------------------------------------------------------------------------
+      e2qp = Greens_re%m12
+      if (bminus) then
+         call matrix_2qp(+1,+1,+1,+1, 0.0_dp,0.0_dp, .true., Ep,En, e2qp)
+      else
+         call matrix_2qp(+1,+1,+1,+1, 0.0_dp,0.0_dp, .true., En,Ep, e2qp)
+      end if
+      if (size(e2qp%elem) > 0) then
+         e2qp_min = minval(e2qp%elem); e2qp_max = maxval(e2qp%elem)
+      else
+         e2qp_min = 0; e2qp_max = 0
+      end if
+      write(st,'(1x,a,f12.4,a,f12.4,a,i10,a)') 'Unperturbed 2QP energies (MeV): min =', e2qp_min, &
+         ',  max =', e2qp_max, '  (', size(e2qp%elem), ' 2QP pairs)'; call writelog(st)
+      write(st,'(1x,a,f12.4,a,f12.4)') 'Max QP energy (MeV): protons =', maxval(Ep), &
+         ',  neutrons =', maxval(En); call writelog(st)
 
    end subroutine init_pnfam_solver
 

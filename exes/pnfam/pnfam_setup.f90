@@ -97,13 +97,15 @@ module pnfam_setup
    ! allow use in setup routines without reading namelist by initizlizing
    real(dp) :: energy_shift_prot=0, energy_shift_neut=0
    real(dp) :: quench_residual_int=1
+   ! KPM solver: bounding frequency Omega_b (MeV). <= 0 means estimate it automatically.
+   real(dp) :: kpm_omega_b=0
 
    namelist /general/ fam_output_filename, print_stdout, use_fam_storage,&
             real_eqrpa, imag_eqrpa, write_amplitudes, amplitude_cutoff
    namelist /ext_field/ beta_type, operator_name, operator_k, compute_crossterms,&
             two_body_current_mode, two_body_current_usep, two_body_current_lecs
    namelist /solver/ max_iter, broyden_history_size, convergence_epsilon,&
-            energy_shift_prot, energy_shift_neut, quench_residual_int
+            energy_shift_prot, energy_shift_neut, quench_residual_int, kpm_omega_b
    namelist /interaction/ interaction_name, require_self_consistency,   &
             require_gauge_invariance, force_j2_terms,                   &
             vpair0, vpair1, vpair_t0, vpair_t1, override_cs0,           &
@@ -199,6 +201,7 @@ contains
       broyden_history_size = 50; convergence_epsilon = 1.0d-7; max_iter = 200
       energy_shift_prot = 0.0_dp; energy_shift_neut = 0.0_dp
       quench_residual_int = 1.0_dp
+      kpm_omega_b = 0.0_dp
       ! INTERACTION
       interaction_name = 'NONE'; force_j2_terms = .false.
       require_gauge_invariance = .false.; require_self_consistency = .true.
