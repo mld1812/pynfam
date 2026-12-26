@@ -132,7 +132,7 @@ contains
       write(st,'(1x,72("-"))'); call writelog(st)
 #ifdef IFAM
       write(st,'(30x,a)') 'CALLING IFAM'; call writelog(st)
-      call ifam
+      call ifam(from_zero=(iexit > 0))
 #elif defined(GMRES)
       write(st,'(30x,a)') 'CALLING GMRES'; call writelog(st)      
       call gmres
@@ -290,10 +290,12 @@ contains
    ! calling this the first time, the module data structures must be initialized
    ! with init_pnfam_solver.
    !---------------------------------------------------------------------------
-   subroutine ifam
+   subroutine ifam(from_zero)
       use pnfam_constants, only : iu, pi, get_timer
       use pnfam_broyden
       implicit none
+
+      logical, intent(in) :: from_zero ! Initial amplitudes are zero (no stored solution read)
 
       ! Finite temperature
       real(dp)    :: ft_real_factor
@@ -335,7 +337,8 @@ contains
          time1 = get_timer()
          if (iter==0) timei0 = time1
 
-         if (abs(quench_residual_int) < 1e-10) then
+         ! dH is zero if the residual interaction is off, or if the amplitudes are still zero
+         if ((iter == 0 .and. from_zero) .or. abs(quench_residual_int) < 1e-10) then
             call set_val_bbm(dHqp_im,0d0)
             call set_val_bbm(dHqp_re,0d0)
          else
@@ -457,7 +460,7 @@ contains
       real(dp)    :: ft_real_factor
       complex(dp) :: ft_cmplx_factor
 
-      integer :: iter, ixterm, nxy, i, j
+      integer :: iter, ixterm, nxy, nvec, i, j
       real(dp) :: re_s, im_s
       real(dp) :: time1, time2, timei, timei0
       time1=0; time2=0; timei=0; timei0=0      
@@ -469,10 +472,12 @@ contains
 
       ! Allocate memory
       nxy = size(f%mat%elem)
-      allocate(basis(2*nxy, max_iter+1))
+      nvec = bro_start(3) ! Number of X and Y amplitudes below the pairing cutoff
+      ! NB: do not initialize the basis, so that memory is only used for the iterations actually done
+      allocate(basis(nvec, max_iter+1))
       allocate(Hmat(max_iter+1, max_iter))
-      allocate(mres_x(2*nxy))
-      allocate(Z0(2*nxy))
+      allocate(mres_x(nvec))
+      allocate(Z0(nvec))
 
       allocate(betavec(max_iter+1))
       allocate(cn(max_iter))
@@ -508,7 +513,6 @@ contains
          time1 = get_timer()
          if (ncycle==1) timei0 = time1
 
-         basis = czero
          Hmat = czero
          cn = czero
          sn = czero
@@ -518,11 +522,9 @@ contains
          if (ncycle == 1) then
             ! For fist ever initialization, Z0 is zero and r0 is just b=-Fqp
             Z0 = czero
-            do i = 1, nxy
-               basis(i, 1) = dcmplx(-Out_re%m12%elem(i), -Out_im%m12%elem(i))
-               basis(nxy+i, 1) = dcmplx(-Out_re%m21%elem(i), -Out_im%m21%elem(i))
-            end do
-            betanrm0 = dznrm2(2*nxy, basis(1, 1), 1) ! use to compute relative residual norm
+            call gather_complex_xy(Out_re, Out_im, basis(:, 1))
+            basis(:, 1) = -basis(:, 1)
+            betanrm0 = dznrm2(nvec, basis(1, 1), 1) ! use to compute relative residual norm
          else
             ! For restart, need b-H*Z0
             ! Keep Z0 for final solution at the end of cycle
@@ -577,14 +579,12 @@ contains
             ! Get b - H*Z0 = -Fqp - H*Z0 = -(Fqp + H*Z0)
             call add_bbm(Out_re, dRqp_re)
             call add_bbm(Out_im, dRqp_im)
-            do i = 1, nxy
-               basis(i, 1) = dcmplx(-dRqp_re%m12%elem(i), -dRqp_im%m12%elem(i))
-               basis(nxy+i, 1) = dcmplx(-dRqp_re%m21%elem(i), -dRqp_im%m21%elem(i))
-            end do
+            call gather_complex_xy(dRqp_re, dRqp_im, basis(:, 1))
+            basis(:, 1) = -basis(:, 1)
          end if
 
          ! Normalize the first basis vector
-         betanrm = dznrm2(2*nxy, basis(1, 1), 1)
+         betanrm = dznrm2(nvec, basis(1, 1), 1)
          basis(:, 1) = basis(:, 1) / betanrm
          ! Initialize residual
          betavec(1) = betanrm
@@ -605,12 +605,7 @@ contains
             time1 = get_timer()
 
             ! Set Z (X and Y)
-            do i=1,nxy
-               dRqp_re%m12%elem(i) = dble(basis(i, iter))
-               dRqp_re%m21%elem(i) = dble(basis(nxy+i, iter))
-               dRqp_im%m12%elem(i) = dimag(basis(i, iter))
-               dRqp_im%m21%elem(i) = dimag(basis(nxy+i, iter))
-            end do 
+            call scatter_complex_xy(basis(:, iter), dRqp_re, dRqp_im)
 
             ! Do matvec H*Z
 
@@ -661,16 +656,13 @@ contains
             ! End of matvec
 
             ! Store into Krylov subspace
-            do i = 1,nxy
-               basis(i, iter+1) = dcmplx(dRqp_re%m12%elem(i), dRqp_im%m12%elem(i))
-               basis(nxy+i, iter+1) = dcmplx(dRqp_re%m21%elem(i), dRqp_im%m21%elem(i))
-            end do
+            call gather_complex_xy(dRqp_re, dRqp_im, basis(:, iter+1))
             ! Orthogonalize w.r.t. previous Krylov basis vectors
-            call zgemv('C', 2*nxy, iter, cone, basis, 2*nxy, basis(:, iter+1), 1, czero, Hmat(1:iter, iter), 1)
-            call zgemv('N', 2*nxy, iter, -cone, basis, 2*nxy, Hmat(1:iter, iter), 1, cone, basis(:, iter+1), 1)
+            call zgemv('C', nvec, iter, cone, basis, nvec, basis(:, iter+1), 1, czero, Hmat(1:iter, iter), 1)
+            call zgemv('N', nvec, iter, -cone, basis, nvec, Hmat(1:iter, iter), 1, cone, basis(:, iter+1), 1)
 
             ! Normalize current basis vector
-            betanrm = dznrm2(2*nxy, basis(1, iter+1), 1)
+            betanrm = dznrm2(nvec, basis(1, iter+1), 1)
             basis(:, iter+1) = basis(:, iter+1) / betanrm
             ! Set subdiag of Hessenberg
             Hmat(iter+1, iter) = betanrm
@@ -704,16 +696,11 @@ contains
 
          ! Solve triangular problem and get GMRES result mres_x
          call ztrsv('U', 'N', 'N', counter, Hmat, max_iter+1, betavec, 1)
-         call zgemv('N', 2*nxy, counter, cone, basis, 2*nxy, betavec, 1, czero, mres_x, 1)
+         call zgemv('N', nvec, counter, cone, basis, nvec, betavec, 1, czero, mres_x, 1)
          ! Combine Z0 + mres_x
          mres_x = Z0 + mres_x
 
-         do i=1,nxy
-            dRqp_re%m12%elem(i) = dble(mres_x(i))
-            dRqp_re%m21%elem(i) = dble(mres_x(nxy+i))
-            dRqp_im%m12%elem(i) = imag(mres_x(i))
-            dRqp_im%m21%elem(i) = imag(mres_x(nxy+i))
-         end do
+         call scatter_complex_xy(mres_x, dRqp_re, dRqp_im)
 
          ! Strength function
          call contract_bbm(Fqp,dRqp_re,re_s)
@@ -2058,7 +2045,8 @@ contains
    !---------------------------------------------------------------------------
    subroutine init_pnfam_solver
       use pnfam_constants, only : IT_NEUTRON, IT_PROTON
-      use pnfam_broyden, only : qrpa_broin, qrpa_broout, nbroy, broyden_history_size
+      use pnfam_broyden, only : init_broyden, nbroy, bro_ncomp, broyden_history_size
+      use hfb_solution, only : pwi_active_n, pwi_active_p
 
       implicit none
 
@@ -2080,16 +2068,10 @@ contains
 
       if (ft_active .or. hfb_blo_active) then
          use_diagonal_blocks = .true.
-         nbroy = nxy*8
       else
          use_diagonal_blocks = .false.
-         nbroy = nxy*4
       end if
 
-      ! Broyden arrays
-      if (allocated(qrpa_broin)) deallocate(qrpa_broin,qrpa_broout)
-      allocate(qrpa_broin(nbroy),qrpa_broout(nbroy))
-      qrpa_broin = 0; qrpa_broout=0
       si = 1
       ! Don't do broyden if no residual interaction, should just need 1 iteration
       if (abs(quench_residual_int) < 1e-10) then
@@ -2134,6 +2116,9 @@ contains
       Wn%m21 = Vn; Wn%m22 = Un
       Wp%m11 = Up; Wp%m12 = Vp
       Wp%m21 = Vp; Wp%m22 = Up
+      ! U and V are zero for QPs above the pairing cutoff, skip those in the basis transformations
+      call pack_columns_bbm(Wn)
+      call pack_columns_bbm(Wp)
 
       ! External fields in QP basis
       ! Represents.. : [ F11, F20 ; -F02, -F11t ]
@@ -2221,6 +2206,14 @@ contains
       call copy_block_structure_bbm(Fqp, dRqp_re)
       call copy_block_structure_bbm(Fqp, dRqp_im)
 
+      ! Broyden arrays (only for QPs below the pairing cutoff)
+      if (bminus) then
+         call init_broyden(dRqp_re, pwi_active_p, pwi_active_n)
+      else
+         call init_broyden(dRqp_re, pwi_active_n, pwi_active_p)
+      end if
+      write(st,'(1x,a,i0,a,i0)') 'Broyden vector size: ', nbroy, ' of ', bro_ncomp*nxy; call writelog(st)
+
       ! dHqp has same structure as Fqp
       call copy_block_structure_bbm(Fqp, dHqp_re)
       call copy_block_structure_bbm(Fqp, dHqp_im)
@@ -2266,15 +2259,15 @@ contains
          call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,Ep,En,Greens_im%m22)
          end if
       else
-         call matrix_2qp(-1,+1,+1,-1,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m12)
-         call matrix_2qp(-1,+1,+1,-1,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m12)
-         call matrix_2qp(-1,+1,+1,-1,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m21)
-         call matrix_2qp(-1,+1,+1,-1,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m12)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m21)
+         call matrix_2qp(Greens_sign,+1,+1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m21)
          if (use_diagonal_blocks) then
-         call matrix_2qp(-1,+1,-1,-1,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m11)
-         call matrix_2qp(-1,+1,-1,-1,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m11)
-         call matrix_2qp(-1,+1,-1,-1,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m22)
-         call matrix_2qp(-1,+1,-1,-1,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.true., En,Ep,Greens_re%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,-real_eqrpa,-imag_eqrpa,.false.,En,Ep,Greens_im%m11)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.true., En,Ep,Greens_re%m22)
+         call matrix_2qp(Greens_sign,+1,-1,Greens_power,+real_eqrpa,+imag_eqrpa,.false.,En,Ep,Greens_im%m22)
          end if
       end if
 

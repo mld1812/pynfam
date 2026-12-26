@@ -46,8 +46,8 @@ USE_HBLAS = 1
 READ_FUNCTIONAL = 0
 
 # Default optimization flags
-SOLVER = GMRES
-#SOLVER = IFAM
+#SOLVER = GMRES
+SOLVER = IFAM
 IFORT_OPT = -O3
 
 # Library (L) and header/mod files (I)

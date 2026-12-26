@@ -124,8 +124,8 @@ The MPI workflow is designed for load balancing across multiple beta-decay calcu
 the best performance if the number of MPI processes is much larger than the number of beta-decay
 calculations. MPI processes are split into two communicators, one with a small number of "master"
 processes (<= number of beta-decay calculations), and another with a large number of "worker" processes.
-A master process will execute pynfam code for a single beta-decay calculation, and multiple master
-processes allows parallelization across multiple beta-decay calculations. As each master process
+A master process executes pynfam code for one or more beta-decay calculations at the same time, using
+one python thread for each, and multiple master processes can also be used. As each master process
 generates the task lists above, the tasks are distributed to the pool of worker processes, which is
 shared by all master processes. In this way the work load is evenly distributed among the workers, even
 if the number of tasks for different beta-decay calculations differs significantly.
@@ -176,7 +176,16 @@ the same script.
      the set of beta-decay calculations. If less than the total number of calculations, the
      calculations will be executed by these processes in a round-robin fashion. The number
      of mpi worker processes dedicated to running tasks is comm_size - nr_parallel_calcs - 1.
-     If nr_parallel_calcs is 0 or None, it defaults to the number of beta-decay calculations.
+     If nr_parallel_calcs is 0 or None, it defaults to (number of beta-decay calculations) /
+     nthreads_per_calc, rounded up. This is usually 1.
+
+* **nthreads_per_calc (Int or None, optional)**
+
+     The maximum number of beta-decay calculations each master process runs at the same time,
+     using python threads. This is unrelated to OpenMP threads. The threads mostly wait for the
+     workers, so a master only needs 1 cpu. If 0, None or not given, it defaults to as many as
+     needed, up to 150. Use 1 to turn threading off. Threading requires an MPI library which
+     provides MPI_THREAD_MULTIPLE, otherwise pynfam prints a warning and uses 1.
 
 * **rerun_mode (Int)**
 

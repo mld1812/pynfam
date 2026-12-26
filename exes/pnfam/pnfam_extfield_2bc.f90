@@ -54,12 +54,16 @@ contains
     integer :: a_tr,c_tr, sign_a, sign_c, sign_db
     ! Separable loop variables
     integer :: nzac, npb, npd, nld, nlb, izb, izd, ob, jd, jb, ibbx
-    type(extfield_2bc) :: Zrho_n_dir(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zrho_p_dir(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zrho_n_exc(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zrho_p_exc(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zkap_n_dir(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zkap_p_dir(1:nspatial,0:nrx,0:nrx,0:1,0:1,1:nox+1)
+    ! (Each thread has a copy. The optimized version only uses nY0 gaussians, and needs Zkap only
+    !  for the pairing field. The debug versions use the full size.)
+    type(extfield_2bc) :: Zrho_n_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
+    type(extfield_2bc) :: Zrho_p_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
+    type(extfield_2bc) :: Zrho_n_exc(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
+    type(extfield_2bc) :: Zrho_p_exc(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
+    type(extfield_2bc) :: Zkap_n_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
+                                     1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1))
+    type(extfield_2bc) :: Zkap_p_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
+                                     1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1))
     type(extfield_2bc) :: zrho_nd
     type(extfield_2bc) :: zrho_pd
     type(extfield_2bc) :: zrho_ne
@@ -146,6 +150,9 @@ contains
           allocate(op12_elem(nxy))
           op12_elem = 0
        end if
+
+       ! Tabulate the radial matrix elements, which don't depend on the z quantum numbers or spins
+       call build_radial_table(op_k, nrlx)
 
 !$OMP Parallel Default(NONE)&
 !$OMP& SHARED(nzx, zero_2bc, nbx, bminus,&
@@ -441,6 +448,8 @@ contains
        enddo !nzac
 !$OMP End Do
 !$OMP End Parallel
+
+       call free_radial_table
 
        if (use_gam .and. use_del) then
           op%mat%elem = op_elem

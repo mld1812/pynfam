@@ -10,6 +10,7 @@ import inspect
 import tarfile
 import pkg_resources
 import numpy as np
+from math import ceil
 # ----------- Relative Imports -------------
 from ..fortran.hfbtho_run   import hfbthoRun
 from ..fortran.pnfam_run    import pnfamRun
@@ -17,11 +18,15 @@ from ..outputs.pynfam_paths import pynfamPaths
 from ..pynfam_manager       import pynfamManager
 from ..config               import DEFAULTS
 from .mpi_utils             import pynfam_mpi_traits
+from .mpi_utils             import mpi_threads_ok
 from .mpi_utils             import pynfam_warn
 # ------------------------------------------
 
 __version__ = u'2.0.0'
 __date__    = u'2019-07-26'
+
+# Maximum allowed value of nthreads_per_calc
+sup_max_threads = 150
 
 # ------------------------------------------------------------------------------
 def pynfam_input_check(pynfam_inputs):
@@ -42,6 +47,7 @@ def pynfam_input_check(pynfam_inputs):
     # Unpack dicts for convenience
     dirs          = pynfam_inputs[u'directories']
     nr_masters    = pynfam_inputs[u'nr_parallel_calcs']
+    max_threads   = pynfam_inputs.get(u'nthreads_per_calc', None) # optional input
     rerun         = pynfam_inputs[u'rerun_mode']
 
     dripline      = pynfam_inputs[u'hfb_mode'][u'dripline_mode']
@@ -67,6 +73,8 @@ def pynfam_input_check(pynfam_inputs):
         err.append(u"Invalid input for directories. Must be text.")
     if nr_masters is not None and not (isinstance(nr_masters, int) and nr_masters>=0):
         err.append(u"Invalid input for nr_parallel_calcs. Must be positive integer or None")
+    if max_threads is not None and not (isinstance(max_threads, int) and max_threads>=0):
+        err.append(u"Invalid input for nthreads_per_calc. Must be positive integer or None")
     if rerun not in [0,1,2]:
         err.append(u"Invalid input for rerun_mode. Options are [0,1,2].")
     if abs(dripline) not in [0,1,2]:
@@ -317,6 +325,19 @@ def pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check):
     nr_masters = pynfam_inputs[input_name]
     rerun      = pynfam_inputs[u'rerun_mode']
 
+    # Maximum number of calcs one master runs at the same time
+    input_name_t = u"nthreads_per_calc"
+    max_threads = pynfam_inputs.get(input_name_t, None) or sup_max_threads
+    if comm_size == 1:
+        max_threads = 1
+    elif max_threads > 1 and nr_calcs > 1 and not mpi_threads_ok():
+        warn.append(u"This MPI library does not provide MPI_THREAD_MULTIPLE. Using {:}=1.".format(input_name_t))
+        max_threads = 1
+    elif max_threads > sup_max_threads:
+        warn.append(u"Supplied {:}={:} is too large. Using {:}={:}.".format(\
+            input_name_t, max_threads, input_name_t, sup_max_threads))
+        max_threads = sup_max_threads
+
     # Set nr_masters here if nr_parallel_calcs is set to use defaults or inconsistent.
     warn_str = None
     if nr_masters:
@@ -330,8 +351,10 @@ def pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check):
             nr_masters = 1
     else:
         # False type (False, None, 0) invokes default value without warning message
-        nr_masters = nr_calcs
+        # (just enough masters to run every calc at the same time)
+        nr_masters = ceil(nr_calcs/max_threads)
     if warn_str: warn.append(warn_str)
+    max_threads = min(max_threads, ceil(nr_calcs/nr_masters))
 
 
     # Split into master/worker groups
@@ -375,7 +398,7 @@ def pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check):
     if check:
         warn.append(u"nr_calcs = {:}".format(nr_calcs))
 
-    return err, warn, comm_master_worker, comm_admin_employee, group, stdout
+    return err, warn, comm_master_worker, comm_admin_employee, group, max_threads, stdout
 
 def pynfam_mpi_init_2bconly(pynfam_inputs, nr_calcs, comm, check):
     #pynfam mpi init when only calculating 2bc. Therefore, we only need the lead worker, one master, and remaining workers.

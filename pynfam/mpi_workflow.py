@@ -8,6 +8,8 @@ from shutil import copy2
 import numpy as np
 import os
 import sys
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 # ----------- Relative Imports -------------
 from .pynfam_manager        import pynfamManager
@@ -37,6 +39,47 @@ __date__    = u'2019-07-26'
 #===============================================================================#
 #                       Primary Pynfam Functions                                #
 #===============================================================================#
+def run_assigned_calcs(icalcs, max_threads, **kwargs):
+    """
+    Run all the calculations assigned to one master process, up to max_threads
+    at a time. The threads mostly wait for the workers, so they need little cpu.
+
+    With MPI, an unhandled exception in one calculation is printed and the others
+    continue. In serial it is raised immediately.
+
+    NB: Everything called from here must be thread safe. In particular, do not
+    call runExe on a master, since it changes the working directory of the whole
+    process. Use runtasks_master to run it on a worker.
+
+    Args:
+        icalcs (iterable of int): Indices of the calculations.
+        max_threads (int): Maximum number of simultaneous calculations.
+        **kwargs: Arguments for pynfam_dripline_calc.
+
+    Returns:
+        list of int: Indices of the calculations which raised an exception.
+    """
+    if not do_mpi:
+        for icalc in icalcs:
+            pynfam_dripline_calc(**kwargs, index=icalc)
+        return []
+
+    def run_one(icalc):
+        try:
+            pynfam_dripline_calc(**kwargs, index=icalc)
+            return None
+        except Exception:
+            msg = u"\n Unhandled exception in pynfam calc index {:}:\n{:}\n"
+            with mu.print_lock:
+                sys.stderr.write(msg.format(icalc, traceback.format_exc()))
+                sys.stderr.flush()
+            return icalc
+
+    with ThreadPoolExecutor(max_workers=max_threads) as executor:
+        failed = list(executor.map(run_one, icalcs))
+    return [i for i in failed if i is not None]
+
+# ------------------------------------------------------------------------------
 def pynfam_mpi_calc(pynfam_inputs, override_settings, check=False):
     """
     A top level function to handle most of the MPI of a large scale pynfam calculation.
@@ -67,7 +110,7 @@ def pynfam_mpi_calc(pynfam_inputs, override_settings, check=False):
         if inp_err: mu.pynfam_abort(comm, inp_err)
 
     # Setup MPI related parameters, split comm into master/worker.
-    inp_err, mpi_wrn, comm_mw, comm_ae, group, stdout = wu.pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check)
+    inp_err, mpi_wrn, comm_mw, comm_ae, group, max_threads, stdout = wu.pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check)
     if rank == 0:
         if inp_err and not check: mu.pynfam_abort(comm, inp_err)
         if mpi_wrn: mu.pynfam_warn(mpi_wrn)
@@ -82,7 +125,8 @@ def pynfam_mpi_calc(pynfam_inputs, override_settings, check=False):
     if rank==0:
         wu.pynfam_init_dirs(pynfam_inputs)
 
-    # Assign calcs to masters round-robin
+    # Assign calcs to masters round-robin. Each master runs up to max_threads at a time.
+    failed = []
     if group == 0:
         kwargs = {u'pynfam_inputs': pynfam_inputs,
                   u'override_settings': override_settings,
@@ -91,9 +135,8 @@ def pynfam_mpi_calc(pynfam_inputs, override_settings, check=False):
                   u'stdout': stdout,
                   u'exst_data': exst_data
                   }
-        rank, nr_masters = mu.pynfam_mpi_traits(comm_mw)
-        for icalc in range(rank, nr_calcs, nr_masters):
-            pynfam_dripline_calc(**kwargs, index=icalc)
+        rank_master, nr_masters = mu.pynfam_mpi_traits(comm_mw)
+        failed = run_assigned_calcs(range(rank_master, nr_calcs, nr_masters), max_threads, **kwargs)
 
         if do_mpi: mu.runtasks_killsignal(comm_ae, comm_mw) # Barrier
     # All else are workers. They don't know anything, just run tasks
@@ -102,6 +145,12 @@ def pynfam_mpi_calc(pynfam_inputs, override_settings, check=False):
 
     if do_mpi: comm.Barrier()
     if rank==0: wu.pynfam_finalize(pynfam_inputs)
+
+    # Every calc has finished and the logs are written, so now report failures
+    if do_mpi: comm.Barrier()
+    mu.pynfam_comm_free(comm_ae, comm_mw)
+    if failed:
+        raise RuntimeError(u"Unhandled exceptions in pynfam calc indices {:}. See messages above.".format(failed))
 
 
 def pynfam_mpi_calc_tbc(pynfam_inputs, override_settings, check=False):
@@ -169,6 +218,7 @@ def pynfam_mpi_calc_tbc(pynfam_inputs, override_settings, check=False):
     else:
         mu.runtasks_worker(comm_ae, comm_mw, stdout)
     if do_mpi: comm.Barrier()
+    mu.pynfam_comm_free(comm_ae, comm_mw)
 
 # ------------------------------------------------------------------------------
 def pynfam_dripline_calc(pynfam_inputs, **kwargs):
@@ -325,12 +375,10 @@ def pynfam_calc(index, index2, pynfam_inputs, override_settings, comm, do_fam, s
         beta_logs = []
         all_strs_set = {c.ctr_id: c.all_strengths for c in contour_set}
         ctr_split_set = get_contour_split_set(ctr_main)
-        #print(f"Num elements in ctr split set: f{len(ctr_split_set)}") #this should only have 1 element when no psi overrides - confirmed.
         for split_list in ctr_split_set:
             tot_rates_df  = None
             tot_ratesz_df = None
-            #print(f"Num elements in split_list: {len(split_list)}") #also only 1 element - confirmed.
-            for ctre in split_list: #for one contour, we can ignore the outer two for-loops
+            for ctre in split_list:
                 if ctre.ctr_id is None:
                     ctre.mkdirs(mgr, fam=False)
                     continue
@@ -363,7 +411,7 @@ def pynfam_calc(index, index2, pynfam_inputs, override_settings, comm, do_fam, s
                 if ctre.touching_ft_pole:
                     lab3_list = [contourSetElem.FT_pole_label] + lab3_list
 
-                for lab3 in lab3_list: #if Finite temp is not active, then we only have lab3 = ''.
+                for lab3 in lab3_list:
                     # Make the beta directories
                     lab = os.path.normpath(os.path.join(ctre.subdir,lab3))
                     ctre.mkdirs(mgr, fam=False, label3=lab3)
@@ -375,7 +423,6 @@ def pynfam_calc(index, index2, pynfam_inputs, override_settings, comm, do_fam, s
                         all_strengths_use = ctre.all_strengths
 
                     # Use the not-pole contour interval for phase space approx for pole and not-pole
-                    #print(f"Length of strengths: {len(all_strengths_use)}, key: {all_strengths_use.keys()}") #TESTSAVE
                     shapefacs = shapeFactor(list(all_strengths_use.values()), beta_type, ctre.ctr)
                     shapefacs.updateSettings(psi_setts)
 

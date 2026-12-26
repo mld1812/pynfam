@@ -47,19 +47,13 @@ def initialize_fam_2bc(comm, mgr, fam_ops, setts, rerun, stdout, index, nshells)
             tbc_input = os.path.join(mgr.paths.hfb, u'{:}.tbc'.format(fam_rep.opname))
             if not os.path.exists(tbc_input):
                 GT_Ks_requested.append(fam_rep)
-    if len(GT_Ks_requested) > 1:
-        #call runtasks_master
+    if GT_Ks_requested:
+        #always run on the workers, even for one task: masters may only have 1 cpu
         finished_tasks, err_run, err_msg = runtasks_master(GT_Ks_requested, comm, stdout, index)
         if err_run:   
             msg = [f"Error encountered initializing 2BC:{err_msg}"]
             pynfam_warn(msg, mgr.paths.calclabel, err_run)
-    elif len(GT_Ks_requested) == 1:
-        #run the singular object. 
-        err_msg = GT_Ks_requested[0].runExe(stdout)
-        #err_msg = fam_rep.runExe(stdout)
-        if err_msg is not None:
-            msg = [f"Error encountered initializing 2BC:{err_msg}"]
-            pynfam_warn(msg, mgr.paths.calclabel, True)
+            return True
     return False #no error
     """
     for d in fam_ops:
@@ -120,18 +114,13 @@ def initialize_fam_2bc_all(comm, mgr_list, fam_ops_list, setts_list, stdout):
                 tbc_input = os.path.join(mgr_list[i].paths.hfb, u'{:}.tbc'.format(fam_rep.opname))
                 if not os.path.exists(tbc_input):
                     GT_Ks_requested.append(fam_rep)
-    if len(GT_Ks_requested) > 1:
-        #call runtasks_master
+    if GT_Ks_requested:
+        #always run on the workers, even for one task: masters may only have 1 cpu
         finished_tasks, err_run, err_msg = runtasks_master(GT_Ks_requested, comm, stdout, 0)
         if err_run:   
             msg = [f"Error encountered initializing 2BC:{err_msg}"]
             pynfam_warn(msg, mgr_list[0].paths.calclabel, err_run)
-    elif len(GT_Ks_requested) == 1:
-        #run the singular object.
-        err_msg = fam_rep.runExe(stdout)
-        if err_msg is not None:
-            msg = [f"Error encountered initializing 2BC:{err_msg}"]
-            pynfam_warn(msg, mgr_list[0].paths.calclabel, True)
+            return True
     return False #no error
     
 

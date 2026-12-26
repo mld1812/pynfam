@@ -21,13 +21,160 @@ module pnfam_broyden
 
    real(dp), allocatable, target :: qrpa_broin(:), qrpa_broout(:)
 
+   ! The Broyden vectors only hold 2QP pairs where both QPs are below the pairing cutoff.
+   ! U and V are zero for all other QPs, so their amplitudes are identically zero.
+   ! Components are stored in the order: reX, reY, imX, imY, (reP, reQ, imP, imQ)
+   integer :: bro_ncomp = 0                 ! Number of components (4, or 8 if P and Q are active)
+   integer :: bro_nxy = 0                   ! Number of elements per component without truncation
+   integer :: bro_start(9) = 0              ! Component k is stored in bro_start(k)+1:bro_start(k+1)
+   integer, allocatable, private :: bro_map(:) ! Index in blockmatrix%elem for each Broyden element
+
 contains
+
+   !---------------------------------------------------------------------------
+   ! Allocate the Broyden vectors and find which matrix elements they hold.
+   ! dRqp must have its block structure set. active_r and active_c indicate which
+   ! QPs are below the pairing cutoff, for the row and column particle species.
+   !---------------------------------------------------------------------------
+   subroutine init_broyden(dRqp, active_r, active_c)
+      implicit none
+      type(bigblockmatrix), intent(in) :: dRqp
+      logical, intent(in) :: active_r(:), active_c(:)
+      integer :: n
+
+      bro_nxy = size(dRqp%m12%elem)
+      bro_ncomp = 4
+      if (allocated(dRqp%m11%elem)) bro_ncomp = 8
+
+      if (allocated(bro_map)) deallocate(bro_map)
+      allocate(bro_map(bro_ncomp*bro_nxy))
+      bro_start = 0
+      n = 0
+      call add_component(1, dRqp%m12)
+      call add_component(2, dRqp%m21)
+      call add_component(3, dRqp%m12)
+      call add_component(4, dRqp%m21)
+      if (bro_ncomp == 8) then
+         call add_component(5, dRqp%m11)
+         call add_component(6, dRqp%m22)
+         call add_component(7, dRqp%m11)
+         call add_component(8, dRqp%m22)
+      end if
+      bro_map = bro_map(1:n)
+      nbroy = n
+
+      if (allocated(qrpa_broin)) deallocate(qrpa_broin, qrpa_broout)
+      allocate(qrpa_broin(nbroy), qrpa_broout(nbroy))
+      qrpa_broin = 0; qrpa_broout = 0
+
+   contains
+
+      subroutine add_component(k, mat)
+         use type_blockmatrix, only : blockmatrix, nb, db, isstart
+         implicit none
+         integer, intent(in) :: k
+         type(blockmatrix), intent(in) :: mat
+         integer :: ibr, ibc, i1, i2, ipt
+
+         ipt = 0
+         do ibr=1, nb
+            ibc = mat%ir2c(ibr)
+            if (ibc == 0) cycle
+            do i2=isstart(ibc), isstart(ibc)+db(ibc)-1 ! column
+               do i1=isstart(ibr), isstart(ibr)+db(ibr)-1 ! row
+                  ipt = ipt + 1
+                  if (active_r(i1) .and. active_c(i2)) then
+                     n = n + 1
+                     bro_map(n) = ipt
+                  end if
+               end do
+            end do
+         end do
+         bro_start(k+1) = n
+      end subroutine add_component
+
+   end subroutine init_broyden
+
+   ! Copy component k from a matrix to a Broyden vector
+   subroutine gather(k, elem, vec)
+      implicit none
+      integer, intent(in) :: k
+      real(dp), intent(in) :: elem(:)
+      real(dp), intent(inout) :: vec(:)
+      integer :: i
+      do i=bro_start(k)+1, bro_start(k+1)
+         vec(i) = elem(bro_map(i))
+      end do
+   end subroutine gather
+
+   ! Copy component k from a Broyden vector to a matrix (elements not stored are zero)
+   subroutine scatter(k, vec, elem)
+      implicit none
+      integer, intent(in) :: k
+      real(dp), intent(in) :: vec(:)
+      real(dp), intent(inout) :: elem(:)
+      integer :: i
+      elem = 0
+      do i=bro_start(k)+1, bro_start(k+1)
+         elem(bro_map(i)) = vec(i)
+      end do
+   end subroutine scatter
+
+   ! Convert X and Y to/from a complex vector with bro_start(3) elements, again
+   ! without the amplitudes that are zero due to the pairing cutoff (for GMRES)
+   subroutine gather_complex_xy(re, im, vec)
+      implicit none
+      type(bigblockmatrix), intent(in) :: re, im
+      complex(dp), intent(out) :: vec(:)
+      integer :: i
+      do i=1, bro_start(2)
+         vec(i) = dcmplx(re%m12%elem(bro_map(i)), im%m12%elem(bro_map(i)))
+      end do
+      do i=bro_start(2)+1, bro_start(3)
+         vec(i) = dcmplx(re%m21%elem(bro_map(i)), im%m21%elem(bro_map(i)))
+      end do
+   end subroutine gather_complex_xy
+
+   subroutine scatter_complex_xy(vec, re, im)
+      implicit none
+      complex(dp), intent(in) :: vec(:)
+      type(bigblockmatrix), intent(inout) :: re, im
+      integer :: i
+      re%m12%elem = 0; re%m21%elem = 0
+      im%m12%elem = 0; im%m21%elem = 0
+      do i=1, bro_start(2)
+         re%m12%elem(bro_map(i)) = dble(vec(i))
+         im%m12%elem(bro_map(i)) = dimag(vec(i))
+      end do
+      do i=bro_start(2)+1, bro_start(3)
+         re%m21%elem(bro_map(i)) = dble(vec(i))
+         im%m21%elem(bro_map(i)) = dimag(vec(i))
+      end do
+   end subroutine scatter_complex_xy
+
+   ! Convert qrpa_broin to/from an array with all bro_ncomp*bro_nxy elements (for storage on disk)
+   subroutine get_full_broin(full)
+      implicit none
+      real(dp), intent(out) :: full(:)
+      integer :: k
+      do k=1, bro_ncomp
+         call scatter(k, qrpa_broin, full((k-1)*bro_nxy+1:k*bro_nxy))
+      end do
+   end subroutine get_full_broin
+
+   subroutine set_full_broin(full)
+      implicit none
+      real(dp), intent(in) :: full(:)
+      integer :: k
+      do k=1, bro_ncomp
+         call gather(k, full((k-1)*bro_nxy+1:k*bro_nxy), qrpa_broin)
+      end do
+   end subroutine set_full_broin
 
    subroutine set_broinout_from_dRqp(dRqp_re, dRqp_im, io)
       implicit none
       type(bigblockmatrix), intent(in) :: dRqp_re, dRqp_im
       character(1), intent(in) :: io
-      integer :: nuv, nvec
       real(dp), pointer :: qrpa_bro(:)
 
       nullify(qrpa_bro)
@@ -37,26 +184,21 @@ contains
          case('o')
             qrpa_bro => qrpa_broout
       end select
-      nuv   = size(dRqp_re%m12%elem)
-      nvec  = nbroy/nuv
 
       ! Make sure sizes match up
-      if (allocated(dRqp_re%m11%elem)) then
-          if (nvec/=8) call abort
-      else
-          if (nvec/=4) call abort
-      end if
+      if (size(dRqp_re%m12%elem) /= bro_nxy) call abort
+      if (allocated(dRqp_re%m11%elem) .neqv. (bro_ncomp == 8)) call abort
 
-      qrpa_bro(1:nuv)         = dRqp_re%m12%elem !rex
-      qrpa_bro(nuv+1:2*nuv)   = dRqp_re%m21%elem !rey
-      qrpa_bro(2*nuv+1:3*nuv) = dRqp_im%m12%elem !imx
-      qrpa_bro(3*nuv+1:4*nuv) = dRqp_im%m21%elem !imy
+      call gather(1, dRqp_re%m12%elem, qrpa_bro) !rex
+      call gather(2, dRqp_re%m21%elem, qrpa_bro) !rey
+      call gather(3, dRqp_im%m12%elem, qrpa_bro) !imx
+      call gather(4, dRqp_im%m21%elem, qrpa_bro) !imy
 
-      if (allocated(dRqp_re%m11%elem)) then
-          qrpa_bro(4*nuv+1:5*nuv) = dRqp_re%m11%elem !rep
-          qrpa_bro(5*nuv+1:6*nuv) = dRqp_re%m22%elem !req
-          qrpa_bro(6*nuv+1:7*nuv) = dRqp_im%m11%elem !imp
-          qrpa_bro(7*nuv+1:8*nuv) = dRqp_im%m22%elem !imq
+      if (bro_ncomp == 8) then
+         call gather(5, dRqp_re%m11%elem, qrpa_bro) !rep
+         call gather(6, dRqp_re%m22%elem, qrpa_bro) !req
+         call gather(7, dRqp_im%m11%elem, qrpa_bro) !imp
+         call gather(8, dRqp_im%m22%elem, qrpa_bro) !imq
       end if
 
    end subroutine
@@ -64,28 +206,21 @@ contains
    subroutine set_dRqp_from_broin(dRqp_re, dRqp_im)
       implicit none
       type(bigblockmatrix), intent(inout) :: dRqp_re, dRqp_im
-      integer :: nuv, nvec
-
-      nuv   = size(dRqp_re%m12%elem)
-      nvec  = nbroy/nuv
 
       ! Make sure sizes match up
-      if (allocated(dRqp_re%m11%elem)) then
-          if (nvec/=8) call abort
-      else
-          if (nvec/=4) call abort
-      end if
+      if (size(dRqp_re%m12%elem) /= bro_nxy) call abort
+      if (allocated(dRqp_re%m11%elem) .neqv. (bro_ncomp == 8)) call abort
 
-      dRqp_re%m12%elem = qrpa_broin(1:nuv)         !rex
-      dRqp_re%m21%elem = qrpa_broin(nuv+1:2*nuv)   !rey
-      dRqp_im%m12%elem = qrpa_broin(2*nuv+1:3*nuv) !imx
-      dRqp_im%m21%elem = qrpa_broin(3*nuv+1:4*nuv) !imy
+      call scatter(1, qrpa_broin, dRqp_re%m12%elem) !rex
+      call scatter(2, qrpa_broin, dRqp_re%m21%elem) !rey
+      call scatter(3, qrpa_broin, dRqp_im%m12%elem) !imx
+      call scatter(4, qrpa_broin, dRqp_im%m21%elem) !imy
 
-      if (allocated(dRqp_re%m11%elem)) then
-          dRqp_re%m11%elem = qrpa_broin(4*nuv+1:5*nuv) !rep
-          dRqp_re%m22%elem = qrpa_broin(5*nuv+1:6*nuv) !req
-          dRqp_im%m11%elem = qrpa_broin(6*nuv+1:7*nuv) !imp
-          dRqp_im%m22%elem = qrpa_broin(7*nuv+1:8*nuv) !imq
+      if (bro_ncomp == 8) then
+         call scatter(5, qrpa_broin, dRqp_re%m11%elem) !rep
+         call scatter(6, qrpa_broin, dRqp_re%m22%elem) !req
+         call scatter(7, qrpa_broin, dRqp_im%m11%elem) !imp
+         call scatter(8, qrpa_broin, dRqp_im%m22%elem) !imq
       end if
 
    end subroutine
@@ -139,12 +274,12 @@ contains
     Real(pr),        Intent(Out)    :: si
     Character(1),    Intent(Out)    :: bbroyden
     Real(pr),        Intent(InOut)  :: vout(N),vin(N)
-    Integer(ipr)                    :: i,j,iter_used,ipos,inext,info
+    Integer(ipr)                    :: iter_used,ipos,inext,info
     Integer(ipr), Allocatable,Save  :: iwork(:)
-    Real(pr),    Allocatable, Save  :: beta(:,:),work(:)
-    Real(pr),    Allocatable, Save  :: df(:,:),dv(:,:),curv(:)
-    Real(pr),                 Save  :: w0
-    Real(pr)                        :: DDOT,DNRM2,normi,gamma,sf,curvature
+    Real(pr),    Allocatable, Save  :: beta(:,:),beta_store(:,:),work(:)
+    Real(pr),    Allocatable, Save  :: df(:,:),dv(:,:),curv(:),gamma(:)
+    Real(pr),    Parameter          :: w0=0.010_pr
+    Real(pr)                        :: DNRM2,normi,sf
     !
     sf=-1.0_pr; Call DAXPY(N,sf,vin,1,vout,1) ! vout' = vout - vin
     si=Maxval(Abs(vout))
@@ -171,48 +306,33 @@ contains
     ipos=iter-1-((iter-2)/M)*M
     inext=iter-((iter-1)/M)*M
     If (iter.Eq.1) Then
-       w0=0.010_pr
-       If(Allocated(curv)) Deallocate(curv,df,dv,beta,work,iwork)
-       Allocate(curv(N),df(N,M),dv(N,M),beta(M,M),work(M),iwork(M))
+       If(Allocated(curv)) Deallocate(curv,df,dv,beta,beta_store,work,iwork,gamma)
+       Allocate(curv(N),df(N,M),dv(N,M),beta(M,M),beta_store(M,M),work(M),iwork(M),gamma(M))
     Else
        df(:,ipos)=vout(:)-df(:,ipos)
        dv(:,ipos)= vin(:)-dv(:,ipos)
-       Normi=1.0_pr/sqrt(DNRM2(N,df(1,ipos),1)**2)
-       Call dscal(N,Normi,df(1,ipos),1)
-       Call dscal(N,Normi,dv(1,ipos),1)
+       Normi=1.0_pr/DNRM2(N,df(1,ipos),1)
+       Call DSCAL(N,Normi,df(1,ipos),1)
+       Call DSCAL(N,Normi,dv(1,ipos),1)
+       Call DAXPY(N,alpha,df(1,ipos),1,dv(1,ipos),1) ! dv stores u = dv + alpha*df (vector u in the paper)
+       ! Overlaps <df_i|df_j> are kept in beta_store (upper triangle), because DSYSV
+       ! overwrites beta. Only the row/column of the new vector df(:,ipos) changes.
+       Call DGEMV('T',N,iter_used,1.0_pr,df(1,1),N,df(1,ipos),1,0.0_pr,work(1),1)
+       beta_store(1:ipos-1,ipos)=work(1:ipos-1)
+       beta_store(ipos,ipos)=w0*w0 + 1.0_pr
+       beta_store(ipos,ipos+1:iter_used)=work(ipos+1:iter_used) ! Empty until the history wraps
+       beta(1:iter_used,1:iter_used)=beta_store(1:iter_used,1:iter_used)
     Endif
-    Do i=1,iter_used
-       Do j=i+1,iter_used
-          beta(i,j)=DDOT(N,df(1, j),1,df(1,i),1)
-       Enddo
-       beta(i,i)= w0*w0  + 1.0_pr
-    Enddo
-    Call DSYTRF('U',iter_used,beta,M,iwork,work,M,info)
-    If(info.Ne.0) call abort(' In Broyden: info at DSYTRF ')
-    Call DSYTRI('U',iter_used,beta,M,iwork,work,info)
-    If(info.Ne.0) call abort(' In Broyden: info at DSYTRI ')
-    Do i=1,iter_used
-       Do j=i+1,iter_used
-          beta(j,i)=beta(i,j)
-       Enddo
-       work(i)=DDOT(N,df(1,i),1,vout,1)
-    Enddo
     curv=alpha*vout
-    Do i=1,iter_used
-       gamma=0.0_pr
-       Do j=1,iter_used
-          gamma=gamma+beta(j,i)*work(j)
-       Enddo
-       curv=curv-gamma*(dv(:,i)+alpha*df(:,i))
-    Enddo
+    If (iter_used.Gt.0) Then
+       Call DGEMV('T',N,iter_used,1.0_pr,df(1,1),N,vout,1,0.0_pr,gamma(1),1) ! c_i = <df_i|vout>
+       Call DSYSV('U',iter_used,1,beta(1,1),M,iwork,gamma(1),M,work,M,info)  ! gamma = beta^(-1)*c
+       If(info.Ne.0) call abort(' In Broyden: info at DSYSV ')
+       Call DGEMV('N',N,iter_used,-1.0_pr,dv(1,1),N,gamma(1),1,1.0_pr,curv(1),1) ! curv = curv - u*gamma
+    End If
     Call DCOPY(N,vout,1,df(1,inext),1)
     Call DCOPY(N,vin ,1,dv(1,inext),1)
-    curvature=DDOT(N,vout,1,curv,1)
-    If(.true.) then !curvature.Gt.-1.0_pr) Then
-       bbroyden='B'; sf=+1.0_pr; Call DAXPY(N,sf,curv,1,vin,1) ! vin = vin + curv
-    Else
-       bbroyden='L'; sf=alpha*0.50_pr; Call DAXPY(N,sf,vout,1,vin,1) ! vin = vin + a/2*vout
-    End If
+    sf=+1.0_pr; Call DAXPY(N,sf,curv,1,vin,1) ! vin = vin + curv
   End Subroutine broyden_method
 
 end module pnfam_broyden

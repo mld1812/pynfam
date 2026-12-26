@@ -39,7 +39,8 @@ module pnfam_spatial_mtxels
              MatrixElement_radx,      MatrixElement_ddGr, &
              MatrixElement_rad_cmplx, MatrixElement_ddGr_cmplx, &
              bp, bz, &
-             ib_zrls, i_zrls, nzz,nzzx,nrr,nll,nss,noo
+             ib_zrls, i_zrls, nzz,nzzx,nrr,nll,nss,noo, &
+             build_radial_table, free_radial_table
              !calculate_Nblock, calculate_Zblock, L_block, zindex, rindex
    public :: n00, MatrixElement_1D ! For debugging
 
@@ -64,6 +65,22 @@ module pnfam_spatial_mtxels
    ! Arrays for speeding up performance
    real(pr), allocatable, dimension(:,:,:,:,:), private, target :: ME1Dz, ME1Dr
    real(pr), allocatable, dimension(:,:,:,:,:), private, target :: ME1Dr_10, ME1Dr_20, ME1Dr_11, ME1Dr_12, ME1Dr_01, ME1Dr_02
+
+   ! Precomputed radial matrix elements without momentum operators (px=0). They depend only on the
+   ! radial quantum numbers, so the 2BC contraction can look them up instead of recomputing them for
+   ! every pair of z quantum numbers and every spin combination. See build_radial_table.
+   real(pr), parameter, private :: radtab_max_gb = 16.0_pr !< Larger tables are not built (falls back to direct sums)
+   logical, private :: use_radtab = .false.
+   integer(ipr), private :: radtab_nmax = -1 !< Largest 2n+|l| in the table
+   integer(ipr), private :: radtab_nst  = 0  !< Number of (n,l) states in the table
+   integer(ipr), allocatable, private :: radtab_ix(:,:)       !< State index of (n,l)
+   integer(ipr), allocatable, private :: radtab_n(:), radtab_l(:) !< (n,l) of a state index
+   integer(8),   allocatable, private :: radtab_start(:,:,:,:) !< Position before (chan,i,j,k,nl=0), -1 if not stored
+   real(pr),     allocatable, private :: radtab(:,:)          !< Matrix elements (gaussian, position)
+   ! Channels: change in angular momentum li+lj-lk-ll and number of x derivatives
+   integer(ipr), parameter, private :: nchan = 6
+   integer(ipr), parameter, private :: chan_dl(nchan) = (/0,0,1,-1,2,-2/)
+   integer(ipr), parameter, private :: chan_dx(nchan) = (/0,2,1, 1,2, 2/)
 
    !! Transforms for storing matrix elements in 1D arrays
    !integer, Public, allocatable :: Zblock(:,:,:,:) !< Indices corresponding to non-zero and different axial matrix elements
@@ -207,6 +224,192 @@ contains
       enddo
 
    end subroutine
+
+   !------------------------------------------------------------------------------
+   !> Precompute the radial matrix elements <i,j|V|k,l> of MatrixElement_radx with px=0,
+   !> for all gaussians and all states with 2n+|l| <= nmax which are needed for the
+   !> K component k_op of the current. Must be called after prep_gaussian.
+   !>
+   !> The table is shared by all threads. If it would be larger than radtab_max_gb it is
+   !> not built, and MatrixElement_radx does the sums directly (same results, but slower).
+   !------------------------------------------------------------------------------
+   subroutine build_radial_table(k_op, nmax)
+     use pnfam_logger
+     implicit none
+     integer(ipr), intent(in) :: k_op !< K of the external field (-1,0,1)
+     integer(ipr), intent(in) :: nmax !< Maximum of 2n+|l| in the basis
+
+     integer(ipr) :: n,l,i,j,k,ll,ic,ierr
+     integer(8) :: ntot
+     real(pr) :: size_gb
+     character(len=160) :: msg
+
+     call free_radial_table
+
+     ! The 1D matrix elements must cover the basis
+     if (nmax > ubound(ME1Dr_10,2)) return
+
+     radtab_nmax = nmax
+     allocate(radtab_ix(0:nmax/2,-nmax:nmax))
+     radtab_ix = 0
+     radtab_nst = 0
+     do l=-nmax,nmax
+        do n=0,(nmax-abs(l))/2
+           radtab_nst = radtab_nst + 1
+           radtab_ix(n,l) = radtab_nst
+        end do
+     end do
+     allocate(radtab_n(radtab_nst), radtab_l(radtab_nst))
+     do l=-nmax,nmax
+        do n=0,(nmax-abs(l))/2
+           radtab_n(radtab_ix(n,l)) = n
+           radtab_l(radtab_ix(n,l)) = l
+        end do
+     end do
+
+     ! Given (i,j,k) and the channel, ll is fixed and only nl is left to run over
+     allocate(radtab_start(nchan,radtab_nst,radtab_nst,radtab_nst))
+     radtab_start = -1
+     ntot = 0
+     do k=1,radtab_nst
+        do j=1,radtab_nst
+           do i=1,radtab_nst
+              do ic=1,nchan
+                 ! The derivatives in the current only change l by 0,K or 2K (or 0,+/-1 for K=0)
+                 if (k_op==0 .and. abs(chan_dl(ic))==2) cycle
+                 if (k_op/=0 .and. chan_dl(ic)*k_op < 0) cycle
+                 ll = radtab_l(i) + radtab_l(j) - radtab_l(k) - chan_dl(ic)
+                 if (abs(ll) > nmax) cycle
+                 radtab_start(ic,i,j,k) = ntot
+                 ntot = ntot + (nmax-abs(ll))/2 + 1
+              end do
+           end do
+        end do
+     end do
+
+     size_gb = (8.0_pr*nY0*ntot + 8.0_pr*size(radtab_start,kind=8))/1.0e9_pr
+     ierr = 0
+     if (size_gb <= radtab_max_gb) allocate(radtab(nY0,ntot), stat=ierr)
+     if (size_gb > radtab_max_gb .or. ierr /= 0) then
+        write(msg,'(A,F8.2,A)') "  * Radial matrix element table not used (would need ", size_gb, " GB)"
+        call writelog(msg)
+        call free_radial_table
+        return
+     end if
+     write(msg,'(A,F8.2,A)') "  * Tabulating radial matrix elements (", size_gb, " GB)..."
+     call writelog(msg)
+
+     call fill_radial_table
+     use_radtab = .true.
+
+   end subroutine build_radial_table
+
+   !------------------------------------------------------------------------------
+   !> Release the table of radial matrix elements
+   !------------------------------------------------------------------------------
+   subroutine free_radial_table
+     implicit none
+     use_radtab = .false.
+     radtab_nmax = -1
+     radtab_nst = 0
+     if (allocated(radtab_ix))    deallocate(radtab_ix)
+     if (allocated(radtab_n))     deallocate(radtab_n)
+     if (allocated(radtab_l))     deallocate(radtab_l)
+     if (allocated(radtab_start)) deallocate(radtab_start)
+     if (allocated(radtab))       deallocate(radtab)
+   end subroutine free_radial_table
+
+   !------------------------------------------------------------------------------
+   !> Same sums as in MatrixElement_radx, but the sums over (nyi,nyj) are the same for all
+   !> states k,l in a pair of shells (2n+|l| = shk, shl), so they are only done once per pair.
+   !------------------------------------------------------------------------------
+   subroutine fill_radial_table
+     implicit none
+     integer(ipr) :: i,j,k,l,ik,il,shi,shj,shk,shl,nyi,nyj,nyk,nyl,dx,dl,ic,g
+     real(pr) :: cij
+     real(pr) :: t(nY0,0:radtab_nmax,0:radtab_nmax), tk(nY0), v(nY0)
+     real(pr), dimension(:,:,:,:,:), pointer, contiguous :: ME1Dx
+
+!$OMP PARALLEL DO COLLAPSE(2) SCHEDULE(DYNAMIC) DEFAULT(SHARED) &
+!$OMP& PRIVATE(i,j,k,l,ik,il,shi,shj,shk,shl,nyi,nyj,nyk,nyl,dx,dl,ic,g,cij,t,tk,v,ME1Dx)
+     do j=1,radtab_nst
+        do i=1,radtab_nst
+           shi = 2*radtab_n(i) + abs(radtab_l(i))
+           shj = 2*radtab_n(j) + abs(radtab_l(j))
+           do shk=0,radtab_nmax
+              do shl=0,radtab_nmax
+                 do dx=0,2
+                    ! Reflection symmetry
+                    if (mod(shi+shj+shk+shl+dx,2) /= 0) cycle
+                    select case(dx)
+                       case(0); ME1Dx => ME1Dr
+                       case(1); ME1Dx => ME1Dr_10
+                       case(2); ME1Dx => ME1Dr_20
+                    end select
+
+                    ! Sum over nyi,nyj
+                    t = 0
+                    do nyi=0,shi
+                       do nyj=0,shj
+                          cij = Cp2c(radtab_n(i),radtab_l(i),nyi)*Cp2c(radtab_n(j),radtab_l(j),nyj)
+                          do nyk=0,shk
+                             do nyl=mod(nyi+nyj+nyk,2),shl,2
+                                do g=1,nY0
+                                   t(g,nyl,nyk) = t(g,nyl,nyk) &
+                                      + radx_sign(nyi,nyj,nyk,nyl)*cij &
+                                      *ME1Dx(g,shi-nyi,shj-nyj,shk-nyk,shl-nyl) &
+                                      *ME1Dr(g,nyi,nyj,nyk,nyl)
+                                end do
+                             end do
+                          end do
+                       end do
+                    end do
+
+                    ! Sum over nyk,nyl for all states in the shells: l = -N,-N+2,...,N
+                    do ik=0,shk
+                       k = radtab_ix((shk-abs(2*ik-shk))/2, 2*ik-shk)
+                       do il=0,shl
+                          l = radtab_ix((shl-abs(2*il-shl))/2, 2*il-shl)
+                          dl = radtab_l(i) + radtab_l(j) - radtab_l(k) - radtab_l(l)
+                          ic = radial_channel(dl,dx)
+                          if (ic == 0) cycle
+                          if (radtab_start(ic,i,j,k) < 0) cycle
+                          v = 0
+                          do nyk=0,shk
+                             tk = 0
+                             do nyl=0,shl
+                                tk = tk + Cp2c(radtab_n(l),radtab_l(l),nyl)*t(:,nyl,nyk)
+                             end do
+                             v = v + Cp2c(radtab_n(k),radtab_l(k),nyk)*tk
+                          end do
+                          radtab(:,radtab_start(ic,i,j,k)+radtab_n(l)+1) = v
+                       end do
+                    end do
+                 end do
+              end do
+           end do
+        end do
+     end do
+!$OMP END PARALLEL DO
+
+   end subroutine fill_radial_table
+
+   !> Table channel for a change dl of angular momentum and dx derivatives (0 = not tabulated)
+   pure integer(ipr) function radial_channel(dl,dx) result(ic)
+     implicit none
+     integer(ipr), intent(in) :: dl,dx
+     do ic=1,nchan
+        if (chan_dl(ic)==dl .and. chan_dx(ic)==dx) return
+     end do
+     ic = 0
+   end function radial_channel
+
+   !> (-1)**(nyi+nyj+(nyi+nyj+nyk+nyl)/2), without evaluating a power
+   pure real(pr) function radx_sign(nyi,nyj,nyk,nyl) result(sgn)
+     implicit none
+     integer(ipr), intent(in) :: nyi,nyj,nyk,nyl
+     sgn = real(1 - 2*mod(nyi+nyj+(nyi+nyj+nyk+nyl)/2, 2), pr)
+   end function radx_sign
 
    !------------------------------------------------------------------------------
    !> Calculates z-component of two-body matrix elements of the interaction:
@@ -398,10 +601,25 @@ contains
      integer(ipr),intent(in) :: mu !< Gaussian width
      real(pr) :: Vr !< Real matrix element (V_{ijkl})_{r,phi}
 
-     real(pr) :: Ci,Cj,Ck,Cl, pf
-     integer(ipr) :: nyi,nyj,nyk,nyl,nxi,nxj,nxk,nxl, ip
+     real(pr) :: Cij, sgn, Vl
+     integer(ipr) :: nyi,nyj,nyk,nyl,nxi,nxj,nxk,nxl, ic
+     integer(8) :: pos
 
      real(pr), dimension(:,:,:,:,:), pointer :: ME1Dx
+
+     ! Look up the matrix element if it is in the table
+     if (use_radtab .and. px==0) then
+        if (max(2*ni+abs(li),2*nj+abs(lj),2*nk+abs(lk),2*nl+abs(ll)) <= radtab_nmax) then
+           ic = radial_channel(li+lj-lk-ll,dx)
+           if (ic > 0) then
+              pos = radtab_start(ic,radtab_ix(ni,li),radtab_ix(nj,lj),radtab_ix(nk,lk))
+              if (pos >= 0) then
+                 Vr = radtab(mu,pos+nl+1)
+                 return
+              end if
+           end if
+        end if
+     end if
 
      nullify(ME1Dx)
      if (dx==0.and.px==0) then
@@ -427,22 +645,23 @@ contains
      Vr=0
      do nyi = 0,2*ni+abs(li)
         nxi = 2*ni+abs(li) - nyi
-        Ci = Cp2c(ni,li,nyi)
         do nyj = 0,2*nj+abs(lj)
            nxj = 2*nj+abs(lj)-nyj
-           Cj = Cp2c(nj,lj,nyj)
+           Cij = Cp2c(ni,li,nyi)*Cp2c(nj,lj,nyj)
            do nyk = 0,2*nk+abs(lk)
               nxk = 2*nk+abs(lk) - nyk
-              Ck = Cp2c(nk,lk,nyk)
-              ! Skip values that lead to imaginary prefactor
+              Vl = 0
+              ! Skip values that lead to imaginary prefactor. The sign alternates with nyl.
+              nyl = mod(nyi+nyj+nyk,2)
+              sgn = radx_sign(nyi,nyj,nyk,nyl)
               do nyl = mod(nyi+nyj+nyk,2),2*nl+abs(ll),2
                  nxl = 2*nl+abs(ll)-nyl
-                 Cl = Cp2c(nl,ll,nyl)
-                 Vr = Vr + &
-                      (-1)**(nyi+nyj+(nyi+nyj+nyk+nyl)/2)*Ci*Cj*Ck*Cl &
+                 Vl = Vl + sgn*Cp2c(nl,ll,nyl) &
                       *ME1Dx(mu,nxi,nxj,nxk,nxl)&
                       *ME1Dr(mu,nyi,nyj,nyk,nyl)
+                 sgn = -sgn
               enddo
+              Vr = Vr + Cij*Cp2c(nk,lk,nyk)*Vl
            enddo
         enddo
      enddo

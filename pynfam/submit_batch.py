@@ -7,6 +7,7 @@ from shutil import copy2
 import os
 import re
 import subprocess
+from .utilities.workflow_utils import sup_max_threads
 # ------------------------------------------
 
 __version__ = u'2.0.0'
@@ -157,9 +158,10 @@ def submit_batch_script(submit        ,
     comm_size = tasks_per_node*nodes
     try:
         nr_masters = min(nr_calcs, int(mpi_calcs))
-    except TypeError:
-        # If nr_masters = None, it defaults to nr_calcs
-        nr_masters = nr_calcs
+    except (TypeError, ValueError):
+        # If nr_masters = None, one master runs up to sup_max_threads calcs (this
+        # assumes nthreads_per_calc = None)
+        nr_masters = -(-nr_calcs//sup_max_threads)
 
     nr_workers = comm_size - nr_masters - 1
     if nr_workers <= 0:

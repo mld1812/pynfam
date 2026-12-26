@@ -34,7 +34,45 @@ module type_bigblockmatrix
        logical           :: imag=.false.
    end type bigblockmatrix
 
+   ! Pointers to the quadrants of a bigblockmatrix, to transpose it without copying the elements
+   type, private :: bbm_view
+       type(blockmatrix), pointer :: m11, m12, m21, m22
+       character(1)      :: t11, t12, t21, t22
+       real(dp)          :: s11, s12, s21, s22
+       logical           :: imag
+   end type bbm_view
+
 contains
+
+   function view_bbm(a) result(v)
+      implicit none
+      type(bigblockmatrix), intent(in), target :: a
+      type(bbm_view) :: v
+      v%m11 => a%m11; v%m12 => a%m12; v%m21 => a%m21; v%m22 => a%m22
+      v%t11 = a%t11; v%t12 = a%t12; v%t21 = a%t21; v%t22 = a%t22
+      v%s11 = a%s11; v%s12 = a%s12; v%s21 = a%s21; v%s22 = a%s22
+      v%imag = a%imag
+   end function view_bbm
+
+   subroutine transpose_view(v)
+      implicit none
+      type(bbm_view), intent(inout) :: v
+      type(blockmatrix), pointer :: auxb
+      real(dp) :: auxs
+      auxb => v%m12; v%m12 => v%m21; v%m21 => auxb
+      auxs = v%s12; v%s12 = v%s21; v%s21 = auxs
+      call switch_trans(v%t11,v%t12,v%t21,v%t22)
+   end subroutine transpose_view
+
+   ! Let triprod skip the zero columns of all allocated quadrants
+   subroutine pack_columns_bbm(a)
+      implicit none
+      type(bigblockmatrix), intent(inout) :: a
+      if (allocated(a%m11%elem)) call pack_columns(a%m11)
+      if (allocated(a%m12%elem)) call pack_columns(a%m12)
+      if (allocated(a%m21%elem)) call pack_columns(a%m21)
+      if (allocated(a%m22%elem)) call pack_columns(a%m22)
+   end subroutine pack_columns_bbm
 
    !----------------------------------------------------------------------------
    ! Allocate any number of quadrants at once
@@ -427,7 +465,7 @@ contains
    !----------------------------------------------------------------------------
    subroutine triprod_bbm_quad(ta, ain, tb, bin, tc, cin, qabc, sabc, tabc, abcij)
       implicit none
-      type(bigblockmatrix), intent(in)  :: ain, bin, cin
+      type(bigblockmatrix), intent(in), target :: ain, bin, cin
       integer, intent(in) :: qabc
       real(dp), intent(in) :: sabc
       character(1), intent(in) :: ta,tb,tc,tabc
@@ -435,19 +473,19 @@ contains
 
       integer :: im, quadrant
       logical :: imag
-      type(bigblockmatrix) :: a, b, c, aux
+      type(bbm_view) :: a, b, c, aux
       logical :: a11,a12,a21,a22
       logical :: b11,b12,b21,b22
       logical :: c11,c12,c21,c22
       real(dp) :: s
 
       ! Setup variables based on inputs
-      a=ain; b=bin; c=cin; quadrant=qabc; s=sabc
+      a=view_bbm(ain); b=view_bbm(bin); c=view_bbm(cin); quadrant=qabc; s=sabc
 
       ! Transpose inputs
-      if (ta=='t') call transpose_bbm(a)
-      if (tb=='t') call transpose_bbm(b)
-      if (tc=='t') call transpose_bbm(c)
+      if (ta=='t') call transpose_view(a)
+      if (tb=='t') call transpose_view(b)
+      if (tc=='t') call transpose_view(c)
 
       ! Transpose output (A B C)^T = C^T B^T A^T
       ! (Note: by transposing the bigblock matrices, quadrant
@@ -455,9 +493,9 @@ contains
       ! to return the requested result)
       if (tabc=='t') then
          aux=a; a=c; c=aux
-         call transpose_bbm(a)
-         call transpose_bbm(b)
-         call transpose_bbm(c)
+         call transpose_view(a)
+         call transpose_view(b)
+         call transpose_view(c)
          if (quadrant==12) then
             quadrant=21
          else if (quadrant==21) then
@@ -557,7 +595,7 @@ contains
    subroutine triprod_bbm(ta,a, tb,b, tc,c, abc)
       implicit none
       type(bigblockmatrix), intent(inout) :: abc
-      type(bigblockmatrix), intent(in)  :: a, b, c
+      type(bigblockmatrix), intent(in), target :: a, b, c
       character(1), intent(in) :: ta,tb,tc
 
       logical :: abc11,abc12,abc21,abc22

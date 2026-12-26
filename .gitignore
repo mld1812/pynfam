@@ -11,3 +11,7 @@ fit_examples/
 pnfam_main.x
 hfbtho_main
 libhfbtho.a
+
+#personal run scripts
+/run_pynfam5.py
+/slurm_ruby_2bc.sh

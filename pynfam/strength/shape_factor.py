@@ -603,9 +603,7 @@ class shapeFactor(phaseSpace):
             #if self.ffk_err[k] and genop not in shapeFactor.al_ops_raw:
             #    continue
             #11/26/23 implement new condition to only skip if crossterm components aren't computed. alternately, disable this check altogether
-            #11/26/24: Ignore it fo rnow
             if genop not in shapeFactor.al_ops_raw and self.ffjk_err(bareop, k):
-                #print("Skipped because missing crossterms")
                 continue
             # Strength
             b[bareop][k] = pre[genop]**2*cstr[u'Strength']

@@ -4085,6 +4085,10 @@ Contains
     Real(pr), Save :: zd2,y1,y2,xx1,s1,vik,f,r,r1,fac1,fac2,rr2,z,z1,zd1,t,  &
                       bb,r2,r12,rrr,rz1,rz2,rrz1,rrz2,xx,rk1,rip1,rkp1,alpha,&
                       beta,xxx
+    Logical :: separable
+    Integer(ipr) :: il,ih,kl,kh
+    Real(pr) :: u2(nleg),wu(nleg)
+    Real(pr), Allocatable :: fr(:,:),fz(:,:),frz(:,:)
     !
     If (debug_solver.Ge.1) Call get_CPU_time('coulom',0)
     !
@@ -4116,12 +4120,81 @@ Contains
        alpha=one/beta
        f=chargee2/Sqrt(pi) ! e^2/Sqrt(pi)
        !
+       ! Quantities that only depend on the integration point u
+       Do j=1,nleg
+          xx=(one-xleg(j)**beta)**alpha       ! change of variable to 0 <= u <= 1
+          xxx=(one-xleg(j)**beta)**(alpha+one)
+          u2(j)=(xleg(j)/(bb*xx))**2          ! u^2
+          wu(j)=fac2*wleg(j)/xxx
+       End Do
+       !
+       ! In the HO basis the mesh is a product of a mesh in r and a mesh in z
+       ! (this is not the case in the THO basis)
+       separable=(nghl.Eq.ngh*ngl)
+       If(separable) Then
+          Do il=1,ngl
+             Do ih=1,ngh
+                i=ih+(il-1)*ngh
+                If(fl(i).Ne.fl(1+(il-1)*ngh) .Or. fh(i).Ne.fh(ih)) separable=.False.
+             End Do
+          End Do
+       End If
+       !
+       If(separable) Then
+          !
+          ! For each u the integrand is a function of (r,r') times a function of
+          ! (z,z'), so the integral over u is a matrix product:
+          !    fr(rr',u) = w(u) * I0(2 u^2 r r') * exp(-2 u^2 r r') * exp(-u^2 (r-r')^2)
+          !    fz(zz',u) = exp(-u^2 (z-z')^2) + exp(-u^2 (z+z')^2)
+          Allocate(fr(ngl*ngl,nleg),fz(ngh*ngh,nleg),frz(ngh*ngh,ngl*ngl))
+!$OMP PARALLEL DO        &
+!$OMP& DEFAULT(NONE)     &
+!$OMP& SHARED(ngh,ngl,nleg,fl,fh,u2,wu,fac1,fr,fz) &
+!$OMP& PRIVATE(j,il,kl,ih,kh,r,r1,z,z1)
+          Do j=1,nleg
+             Do kl=1,ngl
+                r1=fl(1+(kl-1)*ngh)
+                Do il=1,ngl
+                   r=fl(1+(il-1)*ngh)
+                   fr(il+(kl-1)*ngl,j)=wu(j)*besei0(u2(j)*two*r*r1)*Exp(-u2(j)*(r-r1)**2)
+                End Do
+             End Do
+             Do kh=1,ngh
+                z1=fh(kh)
+                Do ih=1,ngh
+                   z=fh(ih)
+                   fz(ih+(kh-1)*ngh,j)=Exp(-u2(j)*(z-z1)**2)+fac1*Exp(-u2(j)*(z+z1)**2)
+                End Do
+             End Do
+          End Do
+!$OMP End Parallel Do
+          Call dgemm('n','t',ngh*ngh,ngl*ngl,nleg,f/bb,fz,ngh*ngh,fr,ngl*ngl,0.0_pr,frz,ngh*ngh)
+          !
+!$OMP PARALLEL DO        &
+!$OMP& DEFAULT(NONE)     &
+!$OMP& SHARED(ngh,ngl,wdcor,vc,frz) &
+!$OMP& PRIVATE(il,ih,kl,kh,i,k)
+          Do kl=1,ngl
+             Do kh=1,ngh
+                k=kh+(kl-1)*ngh
+                Do il=1,ngl
+                   Do ih=1,ngh
+                      i=ih+(il-1)*ngh
+                      vc(i,k)=frz(ih+(kh-1)*ngh,il+(kl-1)*ngl)*wdcor(k) !wdcor=pi*wh*wl*bz*bp*bp
+                   End Do
+                End Do
+             End Do
+          End Do
+!$OMP End Parallel Do
+          Deallocate(fr,fz,frz)
+          !
+       Else
 !$OMP PARALLEL DO        &
 !$OMP& DEFAULT(NONE)     &
 !$OMP& SCHEDULE(DYNAMIC) &
-!$OMP& SHARED(nghl,fl,fh,nleg,xleg,bb,fac1,fac2,wleg,wdcor,vc,f,alpha,beta) &
+!$OMP& SHARED(nghl,fl,fh,nleg,u2,wu,bb,fac1,wdcor,vc,f) &
 !$OMP& PRIVATE(i,r,z,k,r1,z1,rrr,rr2,zd1,zd2,rz1,rz2,rrz1,rrz2, &
-!$OMP&         xx1,j,xx,y1,s1,t,y2,vik,xxx)
+!$OMP&         xx1,j,y1,s1,t,y2,vik)
        Do i=1,nghl
           r = fl(i); z = fh(i)
           Do k=1,i
@@ -4137,12 +4210,10 @@ Contains
              ! Gauss-Legendre integration over u from 0 to D
              xx1=zero
              Do j=1,nleg
-                xx=(one-xleg(j)**beta)**alpha ! change of variable to 0 <= u <= 1
-                xxx=(one-xleg(j)**beta)**(alpha+one)
-                y1=(xleg(j)/(bb*xx))**2 ! u^2
+                y1=u2(j)                ! u^2
                 s1=y1*rrr               ! 2 u^2 r r'
                 y2=besei0(s1)           ! I0( 2 u^2 r r' ) * exp(-2 u^2 r r')
-                xx1=xx1+fac2*wleg(j)*y2*(Exp(-rz1*y1) + fac1*Exp(-rz2*y1)) / xxx
+                xx1=xx1+wu(j)*y2*(Exp(-rz1*y1) + fac1*Exp(-rz2*y1))
              End Do
              vik=f*xx1/bb
              !
@@ -4152,6 +4223,7 @@ Contains
           End Do  !k
        End Do  !i
 !$OMP End Parallel Do
+       End If
        !
     End If
 

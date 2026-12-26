@@ -8,7 +8,7 @@
 module pnfam_storage
   use pnfam_setup
   use pnfam_interaction
-  use pnfam_broyden, only : qrpa_broin
+  use pnfam_broyden, only : get_full_broin, set_full_broin, bro_ncomp
   use type_gamdel_2bc
   !use pnfam_hamiltonian, only : rhox
   !use type_densityset
@@ -258,7 +258,7 @@ Contains
     integer :: nxy_r, ibroy, ibroy_r
     !integer :: ngh_r, ngl_r
     integer :: nxterms, ixterm, nxterms_r
-    real(dp), allocatable :: qrpa_broin_r(:)
+    real(dp), allocatable :: qrpa_broin_r(:), qrpa_broin_full(:)
     ! Populated directly from read: si, dRqp_re%m*%elem, dRqp_im%m*%elem
 
     !---------------------------------------------------------------------
@@ -335,14 +335,11 @@ Contains
              Allocate(qrpa_broin_r(ibroy_r*nxy_r))
              Read(lwin,Err=100,End=100) qrpa_broin_r
              ! Allow mismatch in active blocks
-             If (ibroy == ibroy_r) Then
-                qrpa_broin = qrpa_broin_r
-             Else If (ibroy < ibroy_r) Then
-                qrpa_broin = qrpa_broin_r(1:ibroy*nxy_r)
-             Else
-                qrpa_broin(1:ibroy*nxy) = qrpa_broin_r
-             End If
-             Deallocate(qrpa_broin_r)
+             Allocate(qrpa_broin_full(ibroy*nxy))
+             qrpa_broin_full = 0
+             qrpa_broin_full(1:min(ibroy,ibroy_r)*nxy) = qrpa_broin_r(1:min(ibroy,ibroy_r)*nxy)
+             Call set_full_broin(qrpa_broin_full)
+             Deallocate(qrpa_broin_r, qrpa_broin_full)
           Else
              iexit=1
              Read(lwin,Err=100,End=100)
@@ -413,6 +410,7 @@ Contains
     Implicit None
 
     Integer(ipr) :: ixterm, nxterms
+    real(dp), allocatable :: qrpa_broin_full(:)
 
     write(lwou) 'hfb_soln'
     write(lwou) hfb_npr(1), hfb_npr(2)
@@ -455,7 +453,11 @@ Contains
     write(lwou) quench_residual_int
     write(lwou) si
     write(lwou) nxy
-    write(lwou) qrpa_broin
+    ! All matrix elements are stored, including zeros above the pairing cutoff
+    Allocate(qrpa_broin_full(bro_ncomp*nxy))
+    Call get_full_broin(qrpa_broin_full)
+    write(lwou) qrpa_broin_full
+    Deallocate(qrpa_broin_full)
 
     !! THIS IS ONLY PN DENSITIES, ALSO NEED NP
     !write(lwou) ngh, ngl

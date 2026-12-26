@@ -260,7 +260,6 @@ class pynfamPaths(object):
     def copyAllFiles(self, src, dest):
         """ Copy all files (only) from src to dest directory.
         """
-        print(src)
         try:
             src_files = os.listdir(src)
         except:

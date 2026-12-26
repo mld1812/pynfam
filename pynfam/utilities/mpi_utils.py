@@ -35,6 +35,18 @@ p_kill =-9 # Terminate the program.
 # Type of thread lock
 type_lock = type(threading.Lock())
 
+# Keeps messages from different master threads from interleaving
+print_lock = threading.Lock()
+
+# ------------------------------------------------------------------------------
+def mpi_threads_ok():
+    """
+    Is it safe for several threads of one process to call MPI at the same time?
+    mpi4py requests MPI_THREAD_MULTIPLE by default, but the MPI library may
+    provide less without raising an error.
+    """
+    return do_mpi and MPI.Query_thread() == MPI.THREAD_MULTIPLE
+
 # ------------------------------------------------------------------------------
 def _comm_recv(comm, source, tag, status=None):
     """
@@ -300,6 +312,20 @@ def pynfam_comm_split(Comm, nr_calcs, min_mpi_tasks=1, key=1):
     return nr_groups, group, Newcomm
 
 # ------------------------------------------------------------------------------
+def pynfam_comm_free(*comms):
+    """
+    Free communicators made with Split. Python does not do this automatically, and
+    MPI only allows a limited number (e.g. 2048), which a long fit can use up.
+    Collective: every process must call this with its communicators in the same order.
+
+    Args:
+        *comms (MPI.Intracomm): The communicators to free.
+    """
+    if do_mpi:
+        for comm in comms:
+            comm.Free()
+
+# ------------------------------------------------------------------------------
 def pynfam_gather(dist_lists, Comm, root):
     """
     Gather and flatten distributed lists of results to rank=root.
@@ -382,14 +408,15 @@ def pynfam_warn(msg, group=u'', error=None, Comm=None):
     if rank == 0:
         skip = any(e for e in gerr_list)
         if skip:
-            print()
-            print(u" ************************************************** ")
-            print(u"  WARNING raised:")
-            if group: print(u"    Warning in pynfam calc "+str(group))
-            for m in msg: print(u"    "+str(m))
-            print(u" ************************************************** ")
-            print()
-            sys.stdout.flush()
+            with print_lock:
+                print()
+                print(u" ************************************************** ")
+                print(u"  WARNING raised:")
+                if group: print(u"    Warning in pynfam calc "+str(group))
+                for m in msg: print(u"    "+str(m))
+                print(u" ************************************************** ")
+                print()
+                sys.stdout.flush()
     if do_mpi and Comm is not None: skip = Comm.bcast(skip, root=0)
 
     return skip
