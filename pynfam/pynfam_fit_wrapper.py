@@ -1470,8 +1470,6 @@ def pynfam_fit_wrapper(
     # check consistency of parameters between processes
     if mu.do_mpi:
         assert_consistency = comm.bcast(assert_consistency, root=0)
-    #7/26/24: Rarely an error occurs where assert_consistency becomes an array. So, try checking if it's an array.
-    #print(f'Assert_consistency: {assert_consistency}, do_mpi: {mu.do_mpi}, comm_size: {comm_size}')
     if assert_consistency and mu.do_mpi and comm_size > 1:
         flag = True
         my_params = locals()
@@ -2868,8 +2866,6 @@ def pynfam_fit_wrapper_recalc(
     # check consistency of parameters between processes
     if mu.do_mpi:
         assert_consistency = comm.bcast(assert_consistency, root=0)
-    #7/26/24: Rarely an error occurs where assert_consistency becomes an array. So, try checking if it's an array.
-    #print(f'Assert_consistency: {assert_consistency}, do_mpi: {mu.do_mpi}, comm_size: {comm_size}')
     if assert_consistency and mu.do_mpi and comm_size > 1:
         flag = True
         my_params = locals()

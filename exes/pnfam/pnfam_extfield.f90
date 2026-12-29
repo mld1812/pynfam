@@ -144,7 +144,6 @@ module pnfam_extfield
        real(dp), dimension(nghl) :: wf_1, wf_2, dr_wf_2, dz_wf_2, dr_wf_1, dz_wf_1, r
        real(dp), dimension(nghl) :: rho_fac, rhon, rhop
        real(dp), dimension(nghl) :: correction_2bc_vector, correction_2bc_axial_charge, correction_2bc_rsL, I_func
-       logical :: rsL_snm
        ! DME Direct
        !real(dp), dimension(nghl) :: d2z_wf_1, d2r_wf_1, drz_wf_1
        !real(dp), dimension(nghl) :: d2z_wf_2, d2r_wf_2, drz_wf_2
@@ -202,13 +201,9 @@ module pnfam_extfield
 
        ! 3/7/24 Need to call init_extfield_2bc_type to initialize those variables when label = rsL and two body current mode is active
        if (op%use_2bc(6) > 0 .and. (label == 'RS0' .or. label == 'RS1' .or. label == 'RS2' .or. label == 'RS0I' .or. label == 'RS1I')) then
-         rsL_snm = .true.
-         if (op%use_2bc(6) == 2) then
-             rsL_snm = .false.
-         endif
           call init_extfield_2bc_type(.false.)
           !12/5/24 Call forbidden_2bc_rsL here
-          correction_2bc_rsL = forbidden_2bc_rsL(rsL_snm, op%use_2bc(2))
+          correction_2bc_rsL = forbidden_2bc_rsL(op%use_2bc(6))
        end if
        !12/4/24 Calling forbidden 2bc functions just once instead of multiple times.
        if (label == 'P') then
@@ -1138,22 +1133,21 @@ module pnfam_extfield
     !(Contact term in rho_fac is rho * cd / (Mn * Fpi^2); exchange term in tbc_nmlda_i1 is rho/(Mn * Fpi^2) * (I_0(rho)*(2/3 c4 - 1/3 c3 + 1/6))
 
     !2/6/26: test using the DME exc for this instead. Accept use_2bc(2) as a second parameter; if 4 or 5, then use DME instead of SNM/ASNM LDA. 
-    function forbidden_2bc_rsL(use_snm, use_2bc_2) result (iout)
+    function forbidden_2bc_rsL(use_2bc_6) result (iout)
        use hfb_solution, only : nghl
        use hfb_solution, only : hfb_density_coord
        use type_extfield_2bc, only : caux,c3,c4, cd
        use pnfam_constants, only : Mpi, hbarc, IT_ISOSCALAR, IT_PROTON, IT_NEUTRON
        implicit none
-       logical, optional, intent(in) :: use_snm
-       integer, intent(in) :: use_2bc_2 
+       integer, intent(in) :: use_2bc_6 
        logical :: snm
        real(dp), dimension(nghl) :: rho, kf, i0, iout, rhon, rhop
        real(dp) :: m, ca, ch
        character(200) :: st
-       if(.not. present(use_snm)) then
-         snm = .true. !Default: true (use symmetric nuclear matter)
+       if(use_2bc_6 == 1) then
+         snm = .true.
        else
-         snm = use_snm
+         snm = .false.
        endif
        
        ! Constants
@@ -1161,8 +1155,8 @@ module pnfam_extfield
        ca = 2*caux
        ch = 1._dp/3._dp*(2*c4 - c3 + 0.5_dp)
  
-       !Use the dme_exc if use_2bc(2) = 4 or 5, and add the contact term: rho_fac = (caux*2.0_dp*cd)*(rhon + rhop), since dme_exc does not include it.
-       if (use_2bc_2 == 4 .or. use_2bc_2 == 5) then
+       !Use the dme_exc if use_2bc(6) = 3, and add the contact term: rho_fac = (caux*2.0_dp*cd)*(rhon + rhop), since dme_exc does not include it.
+       if (use_2bc_6 == 3) then
          i0 = dme_exc()
          iout = ca*rho*cd + i0
        else

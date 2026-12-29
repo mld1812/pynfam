@@ -316,6 +316,34 @@ def pynfam_init(pynfam_inputs, override_settings):
     return err, warn, nr_calcs, do_fam, exst_data
 
 # ------------------------------------------------------------------------------
+_pinning_warned = set()
+def check_pinning(nr_masters):
+    """
+    Compare the number of masters with the number of ranks that the job script
+    slurm_2bc_pinned.sh pinned to 1 core (environment variable NADMIN = masters +
+    1 lead worker). Each mismatch is only reported once, since fits call this often.
+
+    Args:
+        nr_masters (int): Number of masters pynfam is using.
+
+    Returns:
+        list of str: Warning messages, empty if they match or NADMIN is not set.
+    """
+    try:
+        nr_pinned = int(os.environ[u'NADMIN']) - 1
+    except (KeyError, ValueError):
+        return []
+    if nr_pinned == nr_masters or (nr_pinned, nr_masters) in _pinning_warned:
+        return []
+    _pinning_warned.add((nr_pinned, nr_masters))
+    if nr_pinned > nr_masters:
+        effect = u"{:} worker(s) only have 1 core and will be slow.".format(nr_pinned - nr_masters)
+    else:
+        effect = u"{:} master(s) have the cores of a worker, which wastes them.".format(nr_masters - nr_pinned)
+    return [u"The job script has NMASTERS={:}, but pynfam is using {:} master(s).".format(nr_pinned, nr_masters),
+            effect, u"Set NMASTERS={:} in the job script.".format(nr_masters)]
+
+# ------------------------------------------------------------------------------
 def pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check):
 
     err, warn = [], []
@@ -356,6 +384,8 @@ def pynfam_mpi_init(pynfam_inputs, nr_calcs, comm, check):
     if warn_str: warn.append(warn_str)
     max_threads = min(max_threads, ceil(nr_calcs/nr_masters))
 
+
+    if comm_size > 1: warn.extend(check_pinning(nr_masters))
 
     # Split into master/worker groups
     #if comm_size > 1 and rerun == 2:
@@ -417,6 +447,8 @@ def pynfam_mpi_init_2bconly(pynfam_inputs, nr_calcs, comm, check):
         nr_masters = nr_calcs
     if warn_str: warn.append(warn_str)
 
+
+    if comm_size > 1: warn.extend(check_pinning(nr_masters))
 
     # Split into master/worker groups
     if comm_size > 1:

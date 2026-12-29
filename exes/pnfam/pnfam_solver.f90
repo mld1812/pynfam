@@ -3211,7 +3211,6 @@ contains
       real(dp) :: correction_2bc_rsL(nghl), correction_2bc_axial_charge(nghl)
       real(dp) :: I_func(nghl), R_nuc
       real(dp) :: Rij
-      logical :: rsL_snm
 
       r(:) = 1.0_dp/y(:)
       td_rs0 = 0; td_ps0 = 0; td_rs0i = 0
@@ -3233,8 +3232,7 @@ contains
       correction_2bc_rsL = 0
       if (f%use_2bc(6) > 0) then
          call init_extfield_2bc_type(.false.)
-         rsL_snm = (f%use_2bc(6) /= 2)
-         correction_2bc_rsL = forbidden_2bc_rsL(rsL_snm, f%use_2bc(2))
+         correction_2bc_rsL = forbidden_2bc_rsL(f%use_2bc(6))
       end if
 
       correction_2bc_axial_charge = 0

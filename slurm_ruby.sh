@@ -2,7 +2,7 @@
 #SBATCH -p pdebug 
 #SBATCH -J gsXXX
 #SBATCH -o out_%A.out
-#SBATCH -N 3
+#SBATCH -N 1
 #SBATCH --ntasks-per-node=112
 #SBATCH --time=00-01:00:00   #format days-hh:mm:ss
 

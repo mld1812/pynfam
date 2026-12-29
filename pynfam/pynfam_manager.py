@@ -188,6 +188,11 @@ class pynfamManager(object):
         fam.label = label
         # set namelist
         fam.readNml(fam.rundir)
+        # f90nml reads an empty file without error, so check the energy is there
+        try:
+            fam.omega
+        except (KeyError, TypeError):
+            raise IOError(u"Empty or corrupt pnfam namelist in {:}".format(fam.rundir))
         # read solution data
         outfile = os.path.join(fam.rundir,fam.file_txt)
         fam.updateOutput(outfile, get_soln=True)

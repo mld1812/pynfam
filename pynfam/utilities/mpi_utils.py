@@ -126,7 +126,6 @@ def _processOneResult(future, master, tag, storage, comm):
         # store result
         result = future.result()
         storage['results'].append(result)
-        #print(f"Received result with tag {tag}; {len(storage['results'])} for this index have been received")
         # send results back once all the results have been collected
         if len(storage['results']) >= storage['length']:
             comm.send(tuple(zip(*storage['results'])), dest=master, tag=tag)
@@ -217,7 +216,6 @@ def runtasks_worker(comm_admin, comm_worker, stdout, dbg=0):
                     # Get index, tasks, master (source of message)
                     index, tasks = msg
                     master = status_.Get_source()
-                    #print(f"Master {master} sent {len(tasks)} tasks at time {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
                     # Prepare storage space for results
                     if index not in storages:
                         storages[index] = {'lock': threading.Lock()}
@@ -231,7 +229,6 @@ def runtasks_worker(comm_admin, comm_worker, stdout, dbg=0):
                         future = executor.submit(_runOneTask, task, stdout, dbg)
                         future.add_done_callback(callback)
                 else: # Wait all workers and shutdown executor
-                    #print(f"Received kill command at time {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
                     break
 
 # ------------------------------------------------------------------------------
@@ -246,15 +243,12 @@ def runtasks_killsignal(comm_admin, comm_master):
         comm_master (MPI.Intracomm, int): The MPI communicator for masters
     '''
     # Sync up masters before beginning the finalize process
-    #master_rank = comm_master.Get_rank()
-    #print(f"Master {master_rank} reached kill signal barrier at time {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     comm_master.Barrier()
 
     rank_master, commsize_master = pynfam_mpi_traits(comm_master)
 
     # Send kill signal
     if rank_master == 0:
-        #print(f"Lead master sent kill signal at time {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
         comm_admin.send(p_kill, dest=0, tag=t_master2lead)
 
 # ------------------------------------------------------------------------------

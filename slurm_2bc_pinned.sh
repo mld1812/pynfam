@@ -3,14 +3,14 @@
 #SBATCH -J gsXXX
 #SBATCH -o out_%A.out
 #SBATCH --time=00-01:00:00   #format days-hh:mm:ss
-#SBATCH -N 1
+#SBATCH -N 3
 #SBATCH --exclusive
 
 # Lead worker + masters get 1 core each; workers get WTHREADS cores each.
 # The number of MPI ranks is worked out below, so don't set --ntasks above.
 RUN=${RUN:-./run_pynfam5.py}
-NMASTERS=${NMASTERS:-1}          # nr_parallel_calcs, or 1 if that is None (up to 150 nuclei)
-export WTHREADS=${WTHREADS:-27}  # OpenMP threads per worker (~27 for 2BC, 4 for mostly FAM)
+NMASTERS=${NMASTERS:-1}          # nr_parallel_calcs, or 1 if that is None (up to 150 nuclei). Always 1 for 2BC-only runs (calc_tbc=True)
+export WTHREADS=${WTHREADS:-16}  # OpenMP threads per worker (~27 for 2BC, 4 for mostly FAM)
 export NCORE=112                 # physical cores per node (dane)
 export NADMIN=$(( NMASTERS + 1 ))
 
