@@ -110,11 +110,27 @@ check the memory of the node before running many of them at once.
 
 Not changed:
 
-- The pairing (Delta) part, which is unfinished and still disabled.
-- With `two_body_current_usep = .true.` and K = +1 or -1, most of the time is in a
-  different routine (`MatrixElement_rad_cmplx`), so this case is still slow.
+- The pairing (Delta) part, which was unfinished and disabled at that time. It was added later
+  (see `README_2bc.md`), uses the same table, and makes the contraction about 1.4 times as long (150Sn, 10 shells).
 
-The .tbc format is unchanged, and existing .tbc files are still valid.
+P terms (`two_body_current_usep = .true.`): these were added to the table later (December 2026).
+For K = +1 and -1 they were in a slow routine (`MatrixElement_rad_cmplx`) before.
+
+| K = 1, 1 thread | Before | With the table |
+|---|---|---|
+| 48Ca, 5 shells | 51 s | 0.25 s |
+| 48Ca, 6 shells | 287 s | 0.8 s |
+| 150Sn, 10 shells, with Delta | (about 10 hours, estimated) | 69 s (34 s without P terms) |
+
+- Only the matrix elements with the momentum of particle 1 are stored. Those of particle 2
+  follow from exchanging the particles (`MatrixElement_pdGr`).
+- The table is about 1.75 times as large for K = +1 and -1 (7.8 instead of 4.5 GB at 16 shells).
+  If it is larger than the limit of 16 GB, a table without the P terms is used if that fits.
+- Without the table, the P terms are calculated with real numbers instead of quadruple precision
+  complex numbers (`MatrixElement_dxpy`), which is also faster than before.
+
+The .tbc format was not changed by this, and .tbc files from before are still valid (except for the
+P terms, see `README_2bc.md`).
 
 5. Coulomb table
 ----------------

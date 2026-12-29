@@ -13,18 +13,40 @@ pnfam documentation.
 Status of Implementation
 ------------------------
 
-As of June 2021, only the two-body mean-field contribution to the
-Gamow-Teller operator is implmeneted.
+Both the mean field (Gamma, 2021) and the pairing field (Delta, December 2026) of the
+two-body Gamow-Teller operator are implemented for the full pnFAM calculation. The 3rd digit
+of `two_body_current_mode` selects them: 1 = Gamma, 2 = Delta only, 3 = Gamma and Delta
+(for example 113000 instead of 111000). The approximations (nuclear matter, DME) only have Gamma.
 
-Two-body Gamow-Teller pairing-field is in progress. pnFAM matrices have
-only one block per row and column, but the full two-body external field
-with pairing would break this structure in the QP basis. To implement
-pairing, we must extend the block matrix type to handle completely general
-block structures. This can be accomplished by replacing the r2c and c2r
-methods with lookups in two indpendent arrays, one for block rows and one
-for block columns.
+Forbidden operators only have approximate two-body currents (4th to 6th digit).
 
-Forbidden operators have not been considered.
+Pairing field
+-------------
+
+For beta-minus, the two-body external field is (exchange p and n for beta-plus)
+
+    F_pn = ( Gamma_pn , Delta(+)_pn ; -Delta(-)_pn , 0 )
+
+    Delta(+)_ac = sum_bd J_{ac,bd} kappa_bd    b,d = neutrons    Omega_a + Omega_c = +K
+    Delta(-)_ac = sum_bd J_{bd,ac} kappa_bd    b,d = protons     Omega_a + Omega_c = -K
+
+with J the matrix elements of the current that is not antisymmetrized. Some things to note:
+
+- The current changes the charge in one direction, so it is not hermitian. Delta(+) and
+  Delta(-) are different matrices (`mat12` and `mat21`), and each depends on the pairing tensor
+  of one species only. Delta(+) is zero if the neutrons are not paired, Delta(-) if the protons
+  are not.
+- The lower right corner is -(Gamma_np)^T = 0. With this, every quadrant in the QP basis has
+  only one block per row and column, and the block matrix type does not need to be extended.
+- The blocks of Delta connect different states than the blocks of Gamma. They are set up in
+  `init_pairing_mapping`.
+- The contact current also has a pairing field (`contact_2bc_pairing`). A pair of like nucleons
+  at the same point is a spin singlet, so it depends only on cD = d1 + 2*d2, like the mean field.
+- With `debug` = 2 or 3 in pnfam_extfield_2bc.f90, Gamma and Delta are calculated with the slower
+  separable and non-separable algorithms (including the contact term), for comparisons.
+
+Gamma, Delta and the resulting F20 and F02 were compared with an independent brute-force
+calculation in small bases (3 and 4 shells) and agree to about 1e-13.
 
 Implementation Overview
 -----------------------
@@ -126,6 +148,25 @@ re-computed using the one-body routine every execution.
 The finite range mean field matrix is split into 6 pieces: a c3, c4, and P piece for direct
 and exchange. They are stored with the LECs stripped off, such that when the .tbc file is read
 any new set of LECs from the namelist can be applied.
+
+If the pairing field is requested, the c3, c4 (and P) pieces of Delta(+) and Delta(-) are added
+to the file. A file with the pairing field can also be used for calculations without it. A file
+without the pairing field cannot be used for calculations with it: every pnFAM run would then
+calculate the two-body current again, so make new .tbc files first when changing the mode.
+
+P terms (two_body_current_usep)
+------------------------
+These are the terms of the current with the nucleon momenta p1 and p2, which are neglected by
+default. Before December 2026 they had the wrong overall sign in this code (compare Eqs. A5, 23
+and 28 of Park et al., PRC 67, 055206 (2003); 22 and 27 in the preprint). This affected only calculations with
+`two_body_current_usep = .true.`. A .tbc file from such a calculation is not used for the P terms
+anymore: it is calculated again if the P terms are requested, and otherwise they are ignored.
+
+For K = -1, one of the P terms had a second sign error (in the radial matrix elements of p-d+).
+K = 0 and K = +1 were not affected by that.
+
+Their effect is small. For 150Sn and 162Gd with 10 shells, they change the total quenching factor by
+about +0.2 % and the strength at 4 to 12 MeV by up to about 2 %.
 
 Approximation schemes
 -----------------------

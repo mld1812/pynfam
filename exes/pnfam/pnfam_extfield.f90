@@ -31,6 +31,7 @@ module pnfam_extfield
     public :: deallocate_extfield
     public :: deallocate_crossterms
     public :: set_use_2bc
+    public :: init_pairing_mapping
     public :: tbc_nmlda_da1
     public :: dme_exc
     public :: forbidden_2bc_rsL
@@ -46,7 +47,6 @@ module pnfam_extfield
     ! accessible via op%mat%elem (cf. f%elem previously).
     !----------------------------------------------------------------------------
     subroutine init_external_field(beta_type, label, k, op, use_2bc)
-       use type_blockmatrix, only : allocate_blockmatrix, copy_block_structure
        use pnfam_constants, only : translate_uppercase
        use type_extfield
        implicit none
@@ -106,12 +106,11 @@ module pnfam_extfield
        end if
  
        ! Matrix structure
-       !   - 2 body currents: Add additional blockmatrix for pairing field
-       !   - 1 body GT is (f11, 0; 0, 0), GT2BC has (f11, f12; -f12*, -f11*)
+       !   - 1 body GT is (f_pn, 0; 0, 0)
+       !   - 2 body currents: Add blockmatrices for the pairing fields, (f_pn, Delta(+)_pn; -Delta(-)_pn, 0)
        call init_fam_mapping(op)
        if (op%use_2bc(3) > 1 .and. op%label == 'GT') then ! Delta needed if 2 or 3
-          call allocate_blockmatrix(op%mat12, size(op%mat%elem))
-          call copy_block_structure(op%mat, op%mat12)
+          call init_pairing_mapping(op)
        end if
  
        call ext_field_operator(op)
@@ -677,7 +676,7 @@ module pnfam_extfield
        i2 = get_digit(use_2bc, 4) ! 1=Full Fam, 2=SNM+LDA, 3=ASNM+LDA,
                                   ! 4=DME(exc), 5=DME(exc)+FAM(direct),
                                   ! 6=spin-current sigma(div J)
-       i3 = get_digit(use_2bc, 3) ! 1=Gamma, 2=Delta, 3=Gamma+Delta
+       i3 = get_digit(use_2bc, 3) ! 1=Gamma, 2=Delta, 3=Gamma+Delta (Delta only with i2=1)
        i4 = get_digit(use_2bc, 2) ! if >0, then 2bc P current is active
        i5 = get_digit(use_2bc, 1) ! if >0, then 2bc PS0 current is active
        i6 = get_digit(use_2bc, 0) ! if >0, then 2bc RS0, RS1, RS2 (Spin-Dipole) currents are active
@@ -691,15 +690,12 @@ module pnfam_extfield
        ! Check valid digits. i2 can be equal to 0 (no GT 2bc)
        if ((i1 < 1 .or. i1 > 2) .or. (i2 < 0 .or. i2 > 6) .or. (i3 < 1 .or. i3 > 3)) then
           ierr = 1
-       ! Check valid combos: NM+LDA (i1=2,3) has only Gamma (i3=1) ... and DME?
-       else if (i1 /= 1 .and. i3 /= 1) then
-          ierr = 1
-       ! Only Gamma is implemented as of June 2021
-       else if (i3 /= 1) then
+       ! The pairing field is only implemented for the full FAM. The approximations have only Gamma
+       else if (i2 /= 1 .and. i3 /= 1) then
           ierr = 2
        end if
        if (ierr==1) call abort(" Error: Invalid value supplied for two_body_current_mode.")
-       if (ierr==2) call abort(" Error: This two_body_current_mode is not yet operational.")
+       if (ierr==2) call abort(" Error: The pairing field of the two-body current (3rd digit = 2 or 3) needs the full FAM (2nd digit = 1).")
    
     end subroutine set_use_2bc
  
@@ -822,6 +818,60 @@ module pnfam_extfield
     end subroutine
     
     
+    !-----------------------------------------------------------------------------
+    ! Block structure of the pairing fields Delta(+) and Delta(-) of a two-body current.
+    ! If f connects Omega_a = Omega_c + K, then they connect Omega_a + Omega_c = K for Delta(+)
+    ! and = -K for Delta(-). These are the blocks of f with the column (row) replaced by its
+    ! time-reversed partner. init_fam_mapping must be called first.
+    !-----------------------------------------------------------------------------
+    subroutine init_pairing_mapping(op)
+       use type_blockmatrix, only : allocate_blockmatrix, nb
+       use type_extfield
+       implicit none
+       type(external_field), intent(inout) :: op
+       integer :: ir, ic
+
+       call allocate_blockmatrix(op%mat12, size(op%mat%elem))
+       call allocate_blockmatrix(op%mat21, size(op%mat%elem))
+       op%mat12%elem = 0; op%mat12%ir2c = 0
+       op%mat21%elem = 0; op%mat21%ir2c = 0
+       do ir = 1, nb
+          ic = op%mat%ir2c(ir)
+          if (ic == 0) cycle
+          op%mat12%ir2c(ir) = partner(ic)
+          op%mat21%ir2c(partner(ir)) = ic
+       end do
+       call set_storage(op%mat12)
+       call set_storage(op%mat21)
+
+    contains
+
+       ! The first half of the blocks has Omega > 0, the second half their time-reversed partners
+       integer function partner(ib)
+          integer, intent(in) :: ib
+          partner = merge(ib+nb/2, ib-nb/2, ib <= nb/2)
+       end function partner
+
+       ! Fill the other index arrays from ir2c, storing the blocks in the order of the rows
+       subroutine set_storage(mat)
+          use type_blockmatrix, only : blockmatrix, db
+          type(blockmatrix), intent(inout) :: mat
+          integer :: i, j, im
+          mat%ic2r = 0; mat%ir2m = 0; mat%ic2m = 0
+          im = 1
+          do i = 1, nb
+             j = mat%ir2c(i)
+             if (j == 0) cycle
+             mat%ic2r(j) = i
+             mat%ir2m(i) = im
+             mat%ic2m(j) = im
+             im = im + db(i)*db(j)
+          end do
+       end subroutine set_storage
+
+    end subroutine init_pairing_mapping
+
+
     subroutine deallocate_extfield(e)
        use type_extfield
        use type_blockmatrix, only : deallocate_blockmatrix
@@ -829,6 +879,8 @@ module pnfam_extfield
        type(external_field), intent(inout) :: e
        
        call deallocate_blockmatrix(e%mat)
+       if (allocated(e%mat12%elem)) call deallocate_blockmatrix(e%mat12)
+       if (allocated(e%mat21%elem)) call deallocate_blockmatrix(e%mat21)
        
     end subroutine deallocate_extfield
     

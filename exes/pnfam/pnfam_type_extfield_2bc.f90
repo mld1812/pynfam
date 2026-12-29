@@ -193,7 +193,8 @@ contains
 
       call zero_extfield_2bc(J)
 
-      ! P1 and P2 terms (treated same as ddY0)
+      ! P1 and P2 terms (treated same as ddY0): -1/2 (tau1 x tau2) [p1 (s2.grad) + p2 (s1.grad)] Y0,
+      ! PRC 67, 055206 (2003), Eqs. A5 and 23. (The overall sign was wrong before December 2026.)
       ! (Only difference is the component of P=K. Do it here to save repeat code
       !  and to easily turn off P terms)
       if (use_p) then
@@ -204,13 +205,13 @@ contains
          me_p2d0 = MatrixElement_ddGz(ni,nj,nk,nl,mu, J%k, 0, 2)
          me_p2dm = MatrixElement_ddGz(ni,nj,nk,nl,mu, J%k,-1, 2)
          ! p1-terms
-         J%r0p = +caux_cr2*me_p1dm
-         J%r0z = +caux_2  *me_p1d0
-         J%r0m = -caux_cr2*me_p1dp
+         J%r0p = -caux_cr2*me_p1dm
+         J%r0z = -caux_2  *me_p1d0
+         J%r0m = +caux_cr2*me_p1dp
          ! p2-terms
-         J%rp0 = +caux_cr2*me_p2dm
-         J%rz0 = +caux_2  *me_p2d0
-         J%rm0 = -caux_cr2*me_p2dp
+         J%rp0 = -caux_cr2*me_p2dm
+         J%rz0 = -caux_2  *me_p2d0
+         J%rm0 = +caux_cr2*me_p2dp
       end if
 
       ! Matrix elements depend on the gaussian, so we must loop through terms
@@ -417,7 +418,8 @@ contains
       term = spatial_tm(g) ! 1st or 2nd term d1d2 Y0
       mu   = spatial_mu(g) ! gaussian index
 
-      ! P1 and P2 terms (treated same as ddY0)
+      ! P1 and P2 terms (treated same as ddY0): -1/2 (tau1 x tau2) [p1 (s2.grad) + p2 (s1.grad)] Y0,
+      ! PRC 67, 055206 (2003), Eqs. A5 and 23. (The overall sign was wrong before December 2026.)
       ! (Only difference is the component of P=K. Do it here to save repeat code
       !  and to easily turn off P terms)
       if (term == 1 .and. use_p) then
@@ -428,13 +430,13 @@ contains
          me_p2d0 = MatrixElement_ddGz(ni,nj,nk,nl,mu, J%k, 0, 2)
          me_p2dm = MatrixElement_ddGz(ni,nj,nk,nl,mu, J%k,-1, 2)
          ! p1-terms
-         J%r0p = +caux_cr2*me_p1dm
-         J%r0z = +caux_2  *me_p1d0
-         J%r0m = -caux_cr2*me_p1dp
+         J%r0p = -caux_cr2*me_p1dm
+         J%r0z = -caux_2  *me_p1d0
+         J%r0m = +caux_cr2*me_p1dp
          ! p2-terms
-         J%rp0 = +caux_cr2*me_p2dm
-         J%rz0 = +caux_2  *me_p2d0
-         J%rm0 = -caux_cr2*me_p2dp
+         J%rp0 = -caux_cr2*me_p2dm
+         J%rz0 = -caux_2  *me_p2d0
+         J%rm0 = +caux_cr2*me_p2dp
       end if
 
       ! Matrix elements depend on the gaussian, so we must loop through terms
@@ -723,30 +725,6 @@ contains
 
    end function
 
-   function calc_del(J, sa, sc, sd, sb, kapp, kapn, bminus) result(del)
-      implicit none
-
-      type(extfield_2bc), intent(in) :: J
-      real(dp), intent(in) :: kapp, kapn
-      integer, intent(in) :: sa, sc, sd, sb
-      logical, intent(in) :: bminus
-      real(dp) :: del
-
-      real(dp) :: Jrsa, Jrsb, Jrsx
-
-      Jrsa = del_Jrsa(J, sa, sc, sd, sb)
-      Jrsb = del_Jrsb(J, sa, sc, sd, sb)
-      Jrsx = del_Jrsx(J, sa, sc, sd, sb)
-
-      del = 0
-      if (bminus) then
-         del = (Jrsa + h*Jrsx)*kapn + (Jrsb + h*Jrsx)*kapp
-      else
-         del = (Jrsa - h*Jrsx)*kapp + (Jrsb - h*Jrsx)*kapn
-      end if
-
-   end function
-
    function calc_gam_sep(Jdn,Jdp,Jen,Jep, sa, sc, sd, sb, bminus) result(gam)
       implicit none
 
@@ -824,44 +802,62 @@ contains
 
    end function
 
-   function calc_del_sep(Jn,Jp, sa, sc, sd, sb, bminus) result(del)
+   !--------------------------------------------------------------------------------
+   ! Pairing field of the two-body current: spin and isospin sums for one pair (b,d), without kappa.
+   !
+   !   Delta(+)_{ac} = 1/2 sum_{bd} Jbar_{ac,bd} kappa_{bd}  = sum_{bd} J_{ac,bd} kappa_{bd}
+   !   Delta(-)_{ac} = 1/2 sum_{bd} kappa*_{bd} Jbar_{bd,ac} = sum_{bd} J_{bd,ac} kappa*_{bd}
+   !
+   ! where J_{12,1'2'} is not antisymmetrized (kappa is antisymmetric, so the exchange term only
+   ! cancels the factor 1/2). a is the species created by the current and c the one destroyed.
+   ! The current changes the charge, so only one species can contribute to each field:
+   !   Delta(+): b,d are both of species c. Only t1 contributes, and (t1 x t2) = +i/2
+   !   Delta(-): b,d are both of species a. Only t2 contributes, and (t1 x t2) = +i/2
+   ! (the same for beta- and beta+). The spin matrix elements <s1 s2|...|s1' s2'> are the ones
+   ! used in the direct mean field, in which 1' -> 1 is c -> a and 2' -> 2 is d -> b.
+   !
+   ! The result is ordered as in calc_gam_sep, but there is no separate exchange term:
+   ! (c3, 0, c4, 0, cp, 0)
+   !--------------------------------------------------------------------------------
+   function calc_delp_sep(J, sa, sc, sb, sd) result(del)
       implicit none
 
-      type(extfield_2bc), intent(in) :: Jn,Jp
-      integer, intent(in) :: sa, sc, sd, sb
-      logical, intent(in) :: bminus
-      real(dp) :: del
+      type(extfield_2bc), intent(in) :: J !< Spatial matrix element <a c|J|b d>
+      integer, intent(in) :: sa, sc, sb, sd
+      real(dp) :: del(6)
 
-      type(extfield_2bc) :: Jn1,Jp1
-      real(dp) :: Jrsan, Jrsbn, Jrsxn
-      real(dp) :: Jrsap, Jrsbp, Jrsxp
-
-      ! Create a copy
-      Jn1 = Jn
-      Jp1 = Jp
+      type(extfield_2bc) :: J1
 
       ! Add in 2nd didjY0 term
-      Jn1%rpz = Jn1%rpz + Jn1%rpz2
-      Jp1%rpz = Jp1%rpz + Jp1%rpz2
-
-      Jn1%rzm = Jn1%rzm + Jn1%rzm2
-      Jp1%rzm = Jp1%rzm + Jp1%rzm2
-
-      ! Compute
-      Jrsan = del_Jrsa(Jn1, sa, sc, sd, sb)
-      Jrsbn = del_Jrsb(Jn1, sa, sc, sd, sb)
-      Jrsxn = del_Jrsx(Jn1, sa, sc, sd, sb)
-
-      Jrsap = del_Jrsa(Jp1, sa, sc, sd, sb)
-      Jrsbp = del_Jrsb(Jp1, sa, sc, sd, sb)
-      Jrsxp = del_Jrsx(Jp1, sa, sc, sd, sb)
+      J1 = J
+      J1%rpz = J1%rpz + J1%rpz2
+      J1%rzm = J1%rzm + J1%rzm2
 
       del = 0
-      if (bminus) then
-         del = (Jrsan + h*Jrsxn) + (Jrsbp + h*Jrsxp)
-      else
-         del = (Jrsap - h*Jrsxp) + (Jrsbn - h*Jrsxn)
-      end if
+      del(1) = gam_Jrsa_dir(J1, sa, sb, sd, sc)
+      del(3) = h*gam_Jrsx_dir(J1, sa, sb, sd, sc)
+      del(5) = h*gam_Jrsxp_dir(J1, sa, sb, sd, sc)
+
+   end function
+
+   function calc_delm_sep(J, sa, sc, sb, sd) result(del)
+      implicit none
+
+      type(extfield_2bc), intent(in) :: J !< Spatial matrix element <b d|J|a c>
+      integer, intent(in) :: sa, sc, sb, sd
+      real(dp) :: del(6)
+
+      type(extfield_2bc) :: J1
+
+      ! Add in 2nd didjY0 term
+      J1 = J
+      J1%rpz = J1%rpz + J1%rpz2
+      J1%rzm = J1%rzm + J1%rzm2
+
+      del = 0
+      del(1) = gam_Jrsb_dir(J1, sb, sa, sc, sd)
+      del(3) = h*gam_Jrsx_dir(J1, sb, sa, sc, sd)
+      del(5) = h*gam_Jrsxp_dir(J1, sb, sa, sc, sd)
 
    end function
 
@@ -1456,268 +1452,6 @@ contains
          ! rho_dd
          else
             Jrs = + r0m
-         end if
-
-      end if
-
-   end function
-
-   !--------------------------------------------------------------------------------
-   function del_Jrsa(J, sa, sc, sd, sb) result(Jrs)
-      implicit none
-
-      type(extfield_2bc), intent(in) :: J
-      integer, intent(in) :: sa, sc, sd, sb
-
-      real(dp) :: Jrs
-      real(dp) :: rkp, rkz, rkm
-      !real(dp) :: rpz, rpm, rzm
-      !real(dp) :: r0p, r0z, r0m
-      !real(dp) :: rp0, rz0, rm0
-
-
-      if(.not.init) call stop_not_init
-
-      ! Shorthand for a given spatial term
-      rkp=J%rkp; rkz=J%rkz; rkm=J%rkm
-      !rpz=J%rpz; rpm=J%rpm; rzm=J%rzm
-      !r0p=J%r0p; r0z=J%r0z; r0m=J%r0m
-      !rp0=J%rp0; rz0=J%rz0; rm0=J%rm0
-
-      Jrs = 0
-
-      ! Gam_uu
-      if (sa == +1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = 0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = rkp
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = h*rkz
-         ! rho_dd
-         else
-            Jrs = 0
-         end if
-
-      ! Gam_dd
-      else if (sa == -1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = rkm
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = 0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = 0
-         ! rho_dd
-         else
-            Jrs = -h*rkz
-         end if
-
-      ! Gam_ud
-      else if (sa == +1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = h*rkz
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = 0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = 0
-         ! rho_dd
-         else
-            Jrs = rkp
-         end if
-
-      ! Gam_du
-      else if (sa == -1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = 0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -h*rkz
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = rkm
-         ! rho_dd
-         else
-            Jrs = 0
-         end if
-
-      end if
-
-   end function
-
-   function del_Jrsb(J, sa, sc, sd, sb) result(Jrs)
-      implicit none
-
-      type(extfield_2bc), intent(in) :: J
-      integer, intent(in) :: sa, sc, sd, sb
-
-      real(dp) :: Jrs
-      real(dp) :: rkp, rkz, rkm
-      !real(dp) :: rpz, rpm, rzm
-      !real(dp) :: r0p, r0z, r0m
-      !real(dp) :: rp0, rz0, rm0
-
-
-      if(.not.init) call stop_not_init
-
-      ! Shorthand for a given spatial term
-      rkp=J%rkp; rkz=J%rkz; rkm=J%rkm
-      !rpz=J%rpz; rpm=J%rpm; rzm=J%rzm
-      !r0p=J%r0p; r0z=J%r0z; r0m=J%r0m
-      !rp0=J%rp0; rz0=J%rz0; rm0=J%rm0
-
-      Jrs = 0
-
-      ! Gam_uu
-      if (sa == +1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = -rkm
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = 0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = -h*rkz
-         ! rho_dd
-         else
-            Jrs = 0
-         end if
-
-      ! Gam_dd
-      else if (sa == -1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = 0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -rkp
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = 0
-         ! rho_dd
-         else
-            Jrs = +h*rkz
-         end if
-
-      ! Gam_ud
-      else if (sa == +1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = +h*rkz
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = 0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = -rkp
-         ! rho_dd
-         else
-            Jrs = 0
-         end if
-
-      ! Gam_du
-      else if (sa == -1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = 0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -h*rkz
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = 0
-         ! rho_dd
-         else
-            Jrs = -rkm
-         end if
-
-      end if
-
-   end function
-
-   function del_Jrsx(J, sa, sc, sd, sb) result(Jrs)
-      implicit none
-
-      type(extfield_2bc), intent(in) :: J
-      integer, intent(in) :: sa, sc, sd, sb
-
-      real(dp) :: Jrs
-      !real(dp) :: rkp, rkz, rkm
-      real(dp) :: rpz, rpm, rzm
-      real(dp) :: r0p, r0z, r0m
-      real(dp) :: rp0, rz0, rm0
-
-
-      if(.not.init) call stop_not_init
-
-      ! Shorthand for a given spatial term
-      !rkp=J%rkp; rkz=J%rkz; rkm=J%rkm
-      rpz=J%rpz; rpm=J%rpm; rzm=J%rzm
-      r0p=J%r0p; r0z=J%r0z; r0m=J%r0m
-      rp0=J%rp0; rz0=J%rz0; rm0=J%rm0
-
-      Jrs = 0
-
-      ! Gam_uu
-      if (sa == +1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = -h*rzm - r0m
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -h*rpz + rp0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = h*rz0 - h*r0z
-         ! rho_dd
-         else
-            Jrs = -rpm
-         end if
-
-      ! Gam_dd
-      else if (sa == -1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = -h*rzm + rm0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -h*rpz - r0p
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = +rpm
-         ! rho_dd
-         else
-            Jrs = -h*rz0 + h*r0z
-         end if
-
-      ! Gam_ud
-      else if (sa == +1 .and. sc == -1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = h*rz0 + h*r0z
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = 0
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = +h*rpz - r0p
-         ! rho_dd
-         else
-            Jrs = +h*rpz + rp0
-         end if
-
-      ! Gam_du
-      else if (sa == -1 .and. sc == +1) then
-         ! rho_du = rho_ud
-         if (sd == -1 .and. sb == +1) then
-            Jrs = 0
-         else if (sd == +1 .and. sb == -1) then
-            Jrs = -h*rz0 - h*r0z
-         ! rho_uu
-         else if (sd+sb > 0) then
-            Jrs = +h*rzm + rm0
-         ! rho_dd
-         else
-            Jrs = +h*rzm - r0m
          end if
 
       end if

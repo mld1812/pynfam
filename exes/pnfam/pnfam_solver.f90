@@ -2457,16 +2457,15 @@ contains
       end if
 
       ! Single particle external field (F_ij*(a^\dagger a) --> m11)
-      ! Represents.. : [ f_pn, 0 ; 0, 0 ], for 2bc w/ pairing: [f11/2, f12; -f12*/2, -f11*]
-      ! Stores...... : [ f_pn, _ ; _, _ ], for 2bc w/ pairing: [f11/2, f12;  f12/2,   f11 ]
+      ! Represents.. : [ f_pn, 0 ; 0, 0 ], for 2bc w/ pairing: [f_pn, Delta(+)_pn ; -Delta(-)_pn, 0]
+      ! Stores...... : [ f_pn, _ ; _, _ ], for 2bc w/ pairing: [f_pn, Delta(+)_pn ;  Delta(-)_pn, _]
+      ! NB: The lower right corner is -(f_np)^T. It is zero with or without two-body currents, because
+      ! the operator only changes the charge in one direction. This also keeps 1 block per row+col in Fqp.
+      call deallocate_bbm(Fsp)
       Fsp%m11 = f%mat
-      ! THIS DOES NOT WORK B/C IT SPOILS THE 1 BLOCK PER ROW+COL STRUCTURE IN FQP
       if (allocated(f%mat12%elem)) then
          Fsp%m12 = f%mat12
-         Fsp%m21 = f%mat12
-         Fsp%m22 = f%mat
-         Fsp%m11%elem = f%mat%elem*0.5_dp
-         Fsp%m22%elem = f%mat%elem*0.5_dp
+         Fsp%m21 = f%mat21
          call set_sign_bbm(Fsp, 1d0,1d0,-1d0,-1d0)
       end if
       if (allocated(g)) then
@@ -2831,9 +2830,9 @@ contains
    !----------------------------------------------
    subroutine setup_extfield()
       use pnfam_constants, only : get_timer
-      use pnfam_extfield, only : init_external_field, setup_crossterms, set_use_2bc
+      use pnfam_extfield, only : init_external_field, setup_crossterms, set_use_2bc, init_pairing_mapping
       use pnfam_storage, only : fam_io
-      use pnfam_extfield_2bc, only : effective_2bc_extfield, debug
+      use pnfam_extfield_2bc, only : effective_2bc_extfield, contact_2bc_pairing, debug
       use type_extfield_2bc, only : init_extfield_2bc_type
       use type_gamdel_2bc, only : calc_totgamdel
       implicit none
@@ -2862,11 +2861,12 @@ contains
       ! use_2bc code is:
       ! * 1st digit: 1=1BC+2BC, 2=2BC only
       ! * 2nd digit: 1=Full FAM, 2=SNM+LDA, 3=ASNM+LDA, 4=DME(exc,dir=0), 5=DME(exc)+FAM(dir)
-      ! * 3rd digit: 1=Gamma, 2=Delta, 3=Gamma+Delta
+      ! * 3rd digit: 1=Gamma, 2=Delta, 3=Gamma+Delta (Delta only with 2nd digit=1)
       if (two_body_current_mode /= 0 .and. operator_name == 'GT') then
          ! Set the 2BC part of the external field type
          call set_use_2bc(f, two_body_current_mode)
          if (f%use_2bc(2) == 0) return !not calculating 2bc for the GT operator.
+         if (f%use_2bc(3) > 1) call init_pairing_mapping(f)
          ! Store the 1-body part (if doing 1BC+2BC)
          if (allocated(elem_tmp)) deallocate(elem_tmp)
          allocate(elem_tmp(size(f%mat%elem)))
@@ -2880,9 +2880,11 @@ contains
          if (abs(debug)<=1) then
             call init_external_field(beta_type=beta_type, label=operator_name, k=operator_k, op=f,&
                     use_2bc=two_body_current_mode)
-            do i=1,size(f%mat%elem)
-               elem_tmp(i) = elem_tmp(i) + f%mat%elem(i)
-            end do
+            if (f%use_2bc(3) /= 2) then
+               do i=1,size(f%mat%elem)
+                  elem_tmp(i) = elem_tmp(i) + f%mat%elem(i)
+               end do
+            end if
  
             ! If mode needs no FAM calc, we are done: F = -sigma tau + sigma tau f(rho)
             if (f%use_2bc(2) /= 1 .and. f%use_2bc(2) /= 5) then
@@ -2914,16 +2916,16 @@ contains
             call fam_io(-2,iexit) ! deallocates f%gam/del
          end if
 
+         ! Pairing only: leave out the 2-body mean field (the 1-body part stays, depending on the 1st digit)
+         if (f%use_2bc(3) == 2) f%mat%elem = 0
+
          ! Add 2-body + 1-body and/or contact part
          do i=1,size(f%mat%elem)
             f%mat%elem(i) = f%mat%elem(i) + elem_tmp(i)
          end do
 
-         ! Pairing only - NB I have not checked the contact parts contribution to pairing is correct
-         if (f%use_2bc(3) == 2) then
-            f%mat12%elem = f%mat%elem
-            call deallocate_blockmatrix(f%mat)
-         end if
+         ! Contact part of the pairing fields (not stored in the .tbc file, like the one of the mean field)
+         if (f%use_2bc(3) > 1 .and. abs(debug)<=1) call contact_2bc_pairing(f)
 
       end if
 

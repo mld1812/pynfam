@@ -19,9 +19,9 @@ module type_extfield
       logical :: parity_even
       integer :: use_2bc(6)
       type(blockmatrix) :: mat
-      type(blockmatrix) :: mat12
+      type(blockmatrix) :: mat12, mat21 ! 2BC pairing fields Delta(+), Delta(-) (allocated only if used)
       type(gamdel_2bc) :: gam
-      type(gamdel_2bc) :: del
+      type(gamdel_2bc) :: del12, del21
    end type external_field
 
 end module type_extfield

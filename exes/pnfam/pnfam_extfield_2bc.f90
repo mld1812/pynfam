@@ -18,11 +18,20 @@ module pnfam_extfield_2bc
 contains
 
   !> Contract Vr, Vz with the density to calculate the effective one body operator
-  !> Fsp_pn = (Gamma_pn, Delta_pn; -Delta_pn*,-Gamma_pn*)
-  !
-  ! Old Notes: (not sure if they're correct/relevant anymore)
-  ! Gamma = J_{abcd} rho_{db} ~ J_{a_c_} --> Like GT+K (a + b = K + c + d)-->(a-c=K)
-  ! Delta = J_{acbd} kap_{db} ~ J_{ac__} --> Like ???? (a + c = K + b + d)-->(a+c=K)
+  !> (written for beta-; for beta+ exchange p and n)
+  !>
+  !>    Fsp_pn = (Gamma_pn, Delta(+)_pn; -Delta(-)_pn, 0)
+  !>
+  !> The lower right corner is -(Gamma_np)^T, which is zero because the current only turns n into p.
+  !> The current is not hermitian, so Delta(+) and Delta(-) are different:
+  !>
+  !>    Gamma_ac    = sum_{bd} Jbar_{ab,cd} rho_{db}            Omega_a - Omega_c =  K
+  !>    Delta(+)_ac = sum_{bd} J_{ac,bd} kappa_{bd}  (b,d = n)  Omega_a + Omega_c =  K   (op%mat12)
+  !>    Delta(-)_ac = sum_{bd} J_{bd,ac} kappa_{bd}  (b,d = p)  Omega_a + Omega_c = -K   (op%mat21)
+  !>
+  !> With kap = kmat(d,b) for b,d with Omega > 0, the pairing tensor in the pnfam basis is
+  !> kappa_{b,dbar} = kap, kappa_{bbar,d} = -kap. The time-reversed basis states have an extra
+  !> sign if the original spin is down, which gives the factors sd and sb below.
   subroutine effective_2bc_extfield(op)
     use type_extfield_2bc
     use type_extfield
@@ -41,14 +50,14 @@ contains
     integer(ipr) :: la,lb,lc,ld !> l quantum numbers
     integer(ipr) :: za,zb,zc,zd !> z quantum numbers
     integer(ipr) :: sa,sb,sc,sd !> s quantum numbers
-    integer(ipr) :: sac,sdb !> Total spin times 2
+    integer(ipr) :: sdb !> Total spin times 2
     integer :: ita,itb,itc,itd !> State index
     integer :: iba,ibb,ibc,ibd !> block number
     integer :: ida,idb,idc,idd !> Number of states in block
     integer :: isa,isb,isc,isd !> Index of 1st state in block ib, overall
     integer :: ina,inb,inc,ind !> Index of state, within the block
     integer :: nac, ndb !> Column major index within a block
-    integer :: img, imd !> Index in vectorized array for 1st element of block
+    integer :: img !> Index in vectorized array for 1st element of block
     ! Handle TR states
     integer :: ita_tr,itc_tr
     integer :: a_tr,c_tr, sign_a, sign_c, sign_db
@@ -60,30 +69,29 @@ contains
     type(extfield_2bc) :: Zrho_p_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
     type(extfield_2bc) :: Zrho_n_exc(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
     type(extfield_2bc) :: Zrho_p_exc(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,1:nox+1)
-    type(extfield_2bc) :: Zkap_n_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
-                                     1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1))
-    type(extfield_2bc) :: Zkap_p_dir(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
-                                     1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1))
+    type(extfield_2bc) :: Zkap_p(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
+                                 1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1)) !> For Delta(+)
+    type(extfield_2bc) :: Zkap_m(1:merge(nY0,nspatial,debug==0),0:nrx,0:nrx,0:1,0:1,&
+                                 1:merge(0,nox+1,debug==0 .and. op%use_2bc(3)==1)) !> For Delta(-)
     type(extfield_2bc) :: zrho_nd
     type(extfield_2bc) :: zrho_pd
     type(extfield_2bc) :: zrho_ne
     type(extfield_2bc) :: zrho_pe
-    type(extfield_2bc) :: zkap_nd
-    type(extfield_2bc) :: zkap_pd
+    type(extfield_2bc) :: zkap
     type(extfield_2bc) :: zero_2bc
     ! Special pnfam treatment
     type(extfield_2bc) :: Jz_dir, Jz_exc, Jz_del, Jr_dir, Jr_exc, Jr_del
-    logical  :: rblock, kblock, gblock, dblock !> non-zero block indicators
-    real(dp) :: rho_p, rho_n, kap_p, kap_n
-    real(dp), dimension(6) :: gam, del
-    real(dp) :: gam1, del1
-    type(gamdel_2bc) :: gam_field, del_field
+    logical  :: gblock, pblock, mblock !> non-zero blocks of Gamma, Delta(+), Delta(-)
+    real(dp) :: rho_p, rho_n, kap_p, kap_m !> kap_p/kap_m: kappa used for Delta(+)/Delta(-)
+    real(dp), dimension(6) :: gam, delp, delm
+    real(dp) :: gam1
+    type(gamdel_2bc) :: gam_field, delp_field, delm_field
     integer  :: g, i, nxy
-    logical  :: bminus, use_del, use_gam
+    logical  :: bminus, use_del
     ! OpenMP
     integer :: ng, op_k, op_nb
-    real(dp), allocatable, dimension(:) :: op_elem, op12_elem
-    integer, allocatable, dimension(:) :: op_ir2c, op_ir2m
+    real(dp), allocatable, dimension(:) :: op_elem, op12_elem, op21_elem
+    integer, allocatable, dimension(:) :: op_ir2c, op_ir2m, op12_ir2c, op12_ir2m, op21_ir2c, op21_ir2m
 
     ! Desired future behavior for use_2bc:
     ! * I don't want to change operator names anywhere, since 2BC should
@@ -96,20 +104,21 @@ contains
     !      1 = 1+2Body, 2 = 2Body only
     ! * 3rd digit:
     !      1 = Gamma only, 2 = Delta only, 3 = Gamma+Delta
+    !      (Gamma is always calculated here, so that the .tbc file is complete.
+    !       For 2 = Delta only it is left out in setup_extfield)
     ! * 0 = 1Body only
     bminus = op%beta_minus
     use_del = op%use_2bc(3) /= 1
-    use_gam = op%use_2bc(3) /= 2
 
-    ! Add additional blockmatrix for pairing field
-    ! (Regular GT is (f11, 0; 0, 0), GT2BC has (f11, f12; -f12*, -f11*)
+    ! Additional blockmatrices for the pairing fields
     nxy = size(op%mat%elem)
-    if (use_del .and. use_gam) then
+    if (use_del) then
        op%mat12%elem = 0
-       call allocate_gamdel(op%del, nxy)
-       call zero_gamdel(op%del)
-       call allocate_gamdel(del_field, nxy)
-       call zero_gamdel(del_field)
+       op%mat21%elem = 0
+       call allocate_gamdel(op%del12, nxy)  ; call zero_gamdel(op%del12)
+       call allocate_gamdel(op%del21, nxy)  ; call zero_gamdel(op%del21)
+       call allocate_gamdel(delp_field, nxy); call zero_gamdel(delp_field)
+       call allocate_gamdel(delm_field, nxy); call zero_gamdel(delm_field)
     end if
     op%mat%elem = 0
     call allocate_gamdel(op%gam, nxy)
@@ -144,42 +153,47 @@ contains
        op_ir2m = op%mat%ir2m
        op_k = op%k
        ng = nY0
-       ! Gam and Del have same block structure (I THINK!) so just need elem
+       if (allocated(op12_ir2c)) deallocate(op12_ir2c, op12_ir2m, op12_elem, op21_ir2c, op21_ir2m, op21_elem)
+       allocate(op12_ir2c(op_nb), op12_ir2m(op_nb), op21_ir2c(op_nb), op21_ir2m(op_nb))
+       allocate(op12_elem(merge(nxy,0,use_del)), op21_elem(merge(nxy,0,use_del)))
+       op12_ir2c = 0; op12_ir2m = 0; op12_elem = 0
+       op21_ir2c = 0; op21_ir2m = 0; op21_elem = 0
        if (use_del) then
-          if (allocated(op12_elem)) deallocate(op12_elem)
-          allocate(op12_elem(nxy))
-          op12_elem = 0
+          op12_ir2c = op%mat12%ir2c; op12_ir2m = op%mat12%ir2m
+          op21_ir2c = op%mat21%ir2c; op21_ir2m = op%mat21%ir2m
        end if
 
        ! Tabulate the radial matrix elements, which don't depend on the z quantum numbers or spins
-       call build_radial_table(op_k, nrlx)
+       call build_radial_table(op_k, nrlx, use_p)
 
 !$OMP Parallel Default(NONE)&
 !$OMP& SHARED(nzx, zero_2bc, nbx, bminus,&
 !$OMP&        nttx, noo, nrr, nll, nss,&
 !$OMP&        nzzx, nzz, ib_zrls, i_zrls, db, isstart,&
 !$OMP&        rmat, kmat,&
-!$OMP&        ng, use_del, use_gam,&
+!$OMP&        ng, use_del,&
 !$OMP&        ntx, hnz, hnr, hnl, hns, ib_itx,&
 !$OMP&        op_ir2c, nox, nrx, nrlx,&
-!$OMP&        op_k, op_ir2m, op_elem, op12_elem, gam_field, del_field)&
+!$OMP&        op_k, op_ir2m, op_elem, gam_field,&
+!$OMP&        op12_ir2c, op12_ir2m, op12_elem, delp_field,&
+!$OMP&        op21_ir2c, op21_ir2m, op21_elem, delm_field)&
 ! Privates are declared, uninitialized on each individual thread
 !$OMP& PRIVATE(nzac,&
-!$OMP&         Zrho_n_dir, Zrho_p_dir, Zrho_n_exc, Zrho_p_exc, Zkap_n_dir, Zkap_p_dir,&
+!$OMP&         Zrho_n_dir, Zrho_p_dir, Zrho_n_exc, Zrho_p_exc, Zkap_p, Zkap_m,&
 !$OMP&         zc, za,&
 !$OMP&         itb, npb, rb, lb, sb, nlb,&
 !$OMP&         itd, npd, rd, ld, sd, nld,&
 !$OMP&         izb, zb, ibb, jb, idb, isb, ibbx, inb,&
 !$OMP&         izd, zd, ibd, jd,      isd,       ind,&
-!$OMP&         ndb, rho_n, rho_p, kap_n, kap_p,&
+!$OMP&         ndb, rho_n, rho_p, kap_p, kap_m,&
 !$OMP&         g, Jz_dir, Jz_exc, Jz_del,&
 !$OMP&         ita_tr, ita, a_tr, ra, la, sa, iba, ida, isa, ina, sign_a,&
 !$OMP&         itc_tr, itc, c_tr, rc, lc, sc, ibc, idc, isc, inc, sign_c,&
-!$OMP&         gblock, gam, del,&
+!$OMP&         gblock, pblock, mblock, gam, delp, delm,&
 !$OMP&         ob, sdb, sign_db,&
-!$OMP&         zrho_nd, zrho_pd, zrho_ne, zrho_pe, zkap_nd, zkap_pd,&
+!$OMP&         zrho_nd, zrho_pd, zrho_ne, zrho_pe, zkap,&
 !$OMP&         Jr_dir, Jr_exc, Jr_del,&
-!$OMP&         nac, img, imd)
+!$OMP&         nac, img)
 
        ! Re-initialized K on each thread
        Jz_dir%k = op_k ; Jr_dir%k = op_k
@@ -195,8 +209,8 @@ contains
           Zrho_p_dir = zero_2bc
           Zrho_n_exc = zero_2bc
           Zrho_p_exc = zero_2bc
-          Zkap_n_dir = zero_2bc
-          Zkap_p_dir = zero_2bc
+          Zkap_p = zero_2bc
+          Zkap_m = zero_2bc
 
           ! zc cycles [0,nzx] then za increases by 1, repeat
           zc = mod(nzac-1,nzx+1)   ! Equivalent to: do za=0,nzx
@@ -238,34 +252,33 @@ contains
                       ndb = ind + (inb-1)*idb ! Vectorized index within block
                       rho_n = rmat(ndb,ibb)*0.5_dp! rho_db
                       rho_p = rmat(ndb,ibbx)*0.5_dp
-                      kap_n = kmat(ndb,ibb) ! -2sb kappa_{d \bar{b}}
-                      kap_p = kmat(ndb,ibbx)
+                      kap_p = kmat(ndb,merge(ibb,ibbx,bminus)) ! kappa_{b \bar{d}}: n for beta-, p for beta+
+                      kap_m = kmat(ndb,merge(ibbx,ibb,bminus)) !                    p for beta-, n for beta+
 
                       ! Loop over gaussians and contract over z, populate Z_db(r,l,k)
                       do g = 1, ng
-                         if (use_gam) then
-                            call calc_Jz_opt(Jz_dir,g,za,zb,zc,zd)
-                            if (zc == zd) then
-                               Jz_exc = Jz_dir
-                            else
-                               call calc_Jz_opt(Jz_exc,g,za,zb,zd,zc)
-                            end if
-                            call add_extfield_2bc(Zrho_n_dir(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_dir, rho_n))
-                            call add_extfield_2bc(Zrho_p_dir(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_dir, rho_p))
-
-                            call add_extfield_2bc(Zrho_n_exc(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_exc, rho_n))
-                            call add_extfield_2bc(Zrho_p_exc(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_exc, rho_p))
+                         call calc_Jz_opt(Jz_dir,g,za,zb,zc,zd)
+                         if (zc == zd) then
+                            Jz_exc = Jz_dir
+                         else
+                            call calc_Jz_opt(Jz_exc,g,za,zb,zd,zc)
                          end if
+                         call add_extfield_2bc(Zrho_n_dir(g,rd,rb,nld,nlb,npb),&
+                            scalar_mult_extfield_2bc(Jz_dir, rho_n))
+                         call add_extfield_2bc(Zrho_p_dir(g,rd,rb,nld,nlb,npb),&
+                            scalar_mult_extfield_2bc(Jz_dir, rho_p))
+
+                         call add_extfield_2bc(Zrho_n_exc(g,rd,rb,nld,nlb,npb),&
+                            scalar_mult_extfield_2bc(Jz_exc, rho_n))
+                         call add_extfield_2bc(Zrho_p_exc(g,rd,rb,nld,nlb,npb),&
+                            scalar_mult_extfield_2bc(Jz_exc, rho_p))
                          if (use_del) then
                             call calc_Jz_opt(Jz_del,g,za,zc,zb,zd)
-                            call add_extfield_2bc(Zkap_n_dir(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_del, rho_n))
-                            call add_extfield_2bc(Zkap_p_dir(g,rd,rb,nld,nlb,npb),&
-                               scalar_mult_extfield_2bc(Jz_del, rho_p))
+                            call add_extfield_2bc(Zkap_p(g,rd,rb,nld,nlb,npb),&
+                               scalar_mult_extfield_2bc(Jz_del, kap_p))
+                            call calc_Jz_opt(Jz_del,g,zb,zd,za,zc)
+                            call add_extfield_2bc(Zkap_m(g,rd,rb,nld,nlb,npb),&
+                               scalar_mult_extfield_2bc(Jz_del, kap_m))
                          end if
                       enddo !ig
                    enddo ! izd
@@ -316,15 +329,18 @@ contains
                 isc = isstart(ibc)-1
                 inc = itc_tr-isc
 
-                ! Gam and Del have same block structure
+                ! Are we in a non-zero block?
                 gblock = (op_ir2c(iba) == ibc)
-                if (.not.gblock) cycle
+                pblock = use_del .and. (op12_ir2c(iba) == ibc)
+                mblock = use_del .and. (op21_ir2c(iba) == ibc)
+                if (.not.(gblock .or. pblock .or. mblock)) cycle
 
                 sign_c = 1
                 if (itc_tr > ntx .and. hns(itc) < 0) sign_c = -1
 
                 gam = 0.0_dp
-                del = 0.0_dp
+                delp = 0.0_dp
+                delm = 0.0_dp
 
                 ! Loop over (d,b) states (k,l,r,s) for the contraction over r.
                 ! There are only 2 ls that give a K, loop over K and 2 ls, which fixes s
@@ -361,7 +377,7 @@ contains
 
                                ! Loop over gaussians and finish the contraction over (r,l)
                                do g = 1,ng
-                                  if (use_gam) then
+                                  if (gblock) then
                                      ! Non TR states
                                      if(la+lb-lc-ld == op_k+1 .or.&
                                         la+lb-lc-ld == op_k   .or.&
@@ -408,21 +424,37 @@ contains
                                         gam = gam + sign_db*calc_gam_sep(zrho_nd,zrho_pd,zrho_ne,zrho_pe,sa,sc,-sd,-sb,bminus)
                                      end if
                                   end if
-                                  if (use_del) then
-                                     ! Non TR states
-                                     zkap_nd = Zkap_n_dir(g,rd,rb,nld,nlb,ibb)
-                                     zkap_pd = Zkap_p_dir(g,rd,rb,nld,nlb,ibb)
-                                     call calc_Jr_opt(Jr_del,g,ra,la, rc,-lc, rb,lb, rd,-ld)
-                                     call multiply_extfield_2bc(zkap_nd, Jr_del)
-                                     call multiply_extfield_2bc(zkap_pd, Jr_del)
-                                     del = del + calc_del_sep(zkap_nd,zkap_pd,sa,sc,sd,sb,bminus)
-                                     ! TR states (don't think I need to negate kappa cuz its really rho_tilde)
-                                     zkap_nd = Zkap_n_dir(g,rd,rb,nld,nlb,ibb)
-                                     zkap_pd = Zkap_p_dir(g,rd,rb,nld,nlb,ibb)
-                                     call calc_Jr_opt(Jr_del,g,ra,-la, rc, lc, rb,-lb, rd, ld)
-                                     call multiply_extfield_2bc(zkap_nd, Jr_del)
-                                     call multiply_extfield_2bc(zkap_pd, Jr_del)
-                                     del = del + sign_db*calc_del_sep(zkap_nd,zkap_pd,sa,sc,-sd,-sb,bminus)
+                                  if (pblock) then
+                                     ! kappa_{b,dbar}
+                                     if (abs(la+lc-lb+ld-op_k) <= 1) then
+                                        zkap = Zkap_p(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr_opt(Jr_del,g,ra,la, rc,lc, rb,lb, rd,-ld)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delp = delp + sd*calc_delp_sep(zkap,sa,sc,sb,-sd)
+                                     end if
+                                     ! kappa_{bbar,d}
+                                     if (abs(la+lc+lb-ld-op_k) <= 1) then
+                                        zkap = Zkap_p(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr_opt(Jr_del,g,ra,la, rc,lc, rb,-lb, rd,ld)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delp = delp - sb*calc_delp_sep(zkap,sa,sc,-sb,sd)
+                                     end if
+                                  end if
+                                  if (mblock) then
+                                     ! kappa_{b,dbar}
+                                     if (abs(lb-ld-la-lc-op_k) <= 1) then
+                                        zkap = Zkap_m(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr_opt(Jr_del,g,rb,lb, rd,-ld, ra,la, rc,lc)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delm = delm + sd*calc_delm_sep(zkap,sa,sc,sb,-sd)
+                                     end if
+                                     ! kappa_{bbar,d}
+                                     if (abs(-lb+ld-la-lc-op_k) <= 1) then
+                                        zkap = Zkap_m(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr_opt(Jr_del,g,rb,-lb, rd,ld, ra,la, rc,lc)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delm = delm - sb*calc_delm_sep(zkap,sa,sc,-sb,sd)
+                                     end if
                                   end if
                                enddo !ig
                             enddo !rd
@@ -432,16 +464,23 @@ contains
                 enddo !ob
 
                 nac = ina+(inc-1)*ida
-                img = op_ir2m(iba)
-                if (use_gam) then
+                if (gblock) then
                    gam = gam*sign_a*sign_c
+                   img = op_ir2m(iba)
                    op_elem(img-1 + nac) = sum(gam)
                    call fill_gamdel(gam_field, img-1 + nac, gam)
                 end if
-                if (use_del) then
-                   del = del*sign_a*sign_c
-                   op12_elem(img-1 + nac) = sum(del)
-                   call fill_gamdel(del_field, img-1 + nac, del)
+                if (pblock) then
+                   delp = delp*sign_a*sign_c
+                   img = op12_ir2m(iba)
+                   op12_elem(img-1 + nac) = sum(delp)
+                   call fill_gamdel(delp_field, img-1 + nac, delp)
+                end if
+                if (mblock) then
+                   delm = delm*sign_a*sign_c
+                   img = op21_ir2m(iba)
+                   op21_elem(img-1 + nac) = sum(delm)
+                   call fill_gamdel(delm_field, img-1 + nac, delm)
                 end if
              enddo !itc
           enddo !ita
@@ -451,20 +490,17 @@ contains
 
        call free_radial_table
 
-       if (use_gam .and. use_del) then
-          op%mat%elem = op_elem
+       op%mat%elem = op_elem
+       op%gam = gam_field
+       if (use_del) then
           op%mat12%elem = op12_elem
-          op%gam = gam_field
-          op%del = del_field
-       else if (use_gam) then
-          op%mat%elem = op_elem
-          op%gam = gam_field
-       else if (use_del) then
-          op%mat%elem = op12_elem
-          op%del = del_field
+          op%mat21%elem = op21_elem
+          op%del12 = delp_field
+          op%del21 = delm_field
        end if
        call deallocate_gamdel(gam_field)
-       call deallocate_gamdel(del_field)
+       call deallocate_gamdel(delp_field)
+       call deallocate_gamdel(delm_field)
 
        if (debug < 0) then
           print *, "END GT 2BC - Optimized"
@@ -485,8 +521,8 @@ contains
           Zrho_p_dir = zero_2bc
           Zrho_n_exc = zero_2bc
           Zrho_p_exc = zero_2bc
-          Zkap_n_dir = zero_2bc
-          Zkap_p_dir = zero_2bc
+          Zkap_p = zero_2bc
+          Zkap_m = zero_2bc
 
           ! zc cycles [0,nzx] then za increases by 1, repeat
           zc = mod(nzac-1,nzx+1)   ! Equivalent to: do za=0,nzx
@@ -528,14 +564,13 @@ contains
                       ndb = ind + (inb-1)*idb ! Vectorized index within block
                       rho_n = rmat(ndb,ibb)*0.5_dp! rho_db
                       rho_p = rmat(ndb,ibbx)*0.5_dp
-                      kap_n = kmat(ndb,ibb) ! -2sb kappa_{d \bar{b}}
-                      kap_p = kmat(ndb,ibbx)
+                      kap_p = kmat(ndb,merge(ibb,ibbx,bminus)) ! kappa_{b \bar{d}}: n for beta-, p for beta+
+                      kap_m = kmat(ndb,merge(ibbx,ibb,bminus)) !                    p for beta-, n for beta+
 
                       ! Loop over gaussians and contract over z, populate Z_db(r,l,k)
                       do g = 1, nspatial
                          call calc_Jz(Jz_dir,g,za,zb,zc,zd)
                          call calc_Jz(Jz_exc,g,za,zb,zd,zc)
-                         call calc_Jz(Jz_del,g,za,zc,zb,zd)
 
                          call add_extfield_2bc(Zrho_n_dir(g,rd,rb,nld,nlb,npb),&
                             scalar_mult_extfield_2bc(Jz_dir, rho_n))
@@ -547,10 +582,14 @@ contains
                          call add_extfield_2bc(Zrho_p_exc(g,rd,rb,nld,nlb,npb),&
                             scalar_mult_extfield_2bc(Jz_exc, rho_p))
 
-                         call add_extfield_2bc(Zkap_n_dir(g,rd,rb,nld,nlb,npb),&
-                            scalar_mult_extfield_2bc(Jz_del, rho_n))
-                         call add_extfield_2bc(Zkap_p_dir(g,rd,rb,nld,nlb,npb),&
-                            scalar_mult_extfield_2bc(Jz_del, rho_p))
+                         if (use_del) then
+                            call calc_Jz(Jz_del,g,za,zc,zb,zd)
+                            call add_extfield_2bc(Zkap_p(g,rd,rb,nld,nlb,npb),&
+                               scalar_mult_extfield_2bc(Jz_del, kap_p))
+                            call calc_Jz(Jz_del,g,zb,zd,za,zc)
+                            call add_extfield_2bc(Zkap_m(g,rd,rb,nld,nlb,npb),&
+                               scalar_mult_extfield_2bc(Jz_del, kap_m))
+                         end if
                       enddo !ig
                    enddo ! izd
                 enddo !izb
@@ -600,19 +639,20 @@ contains
                 isc = isstart(ibc)-1
                 inc = itc_tr-isc
 
-                if (use_del) then
-                    dblock = (op%mat12%ir2c(iba) == ibc) ! Are we in a non-zero block?
-                else
-                    dblock = .false.
-                end if
                 gblock = (op%mat%ir2c(iba) == ibc) ! Are we in a non-zero block?
-                if (.not.gblock .and. .not.dblock) cycle
+                pblock = .false.; mblock = .false.
+                if (use_del) then
+                   pblock = (op%mat12%ir2c(iba) == ibc)
+                   mblock = (op%mat21%ir2c(iba) == ibc)
+                end if
+                if (.not.(gblock .or. pblock .or. mblock)) cycle
 
                 sign_c = 1
                 if (itc_tr > ntx .and. hns(itc) < 0) sign_c = -1
 
                 gam = 0.0_dp
-                del = 0.0_dp
+                delp = 0.0_dp
+                delm = 0.0_dp
 
                 ! Loop over (d,b) states (k,l,r,s) for the contraction over r.
                 ! There are only 2 ls that give a K, loop over K and 2 ls, which fixes s
@@ -698,22 +738,37 @@ contains
                                      end if
 
                                   end if
-                                  if (dblock .and. use_del) then ! always in kblock by construction
-                                     zkap_nd = Zkap_n_dir(g,rd,rb,nld,nlb,ibb)
-                                     zkap_pd = Zkap_p_dir(g,rd,rb,nld,nlb,ibb)
-                                     call calc_Jr(Jr_del,g,ra,la, rc,-lc, rb,lb, rd,-ld)
-                                     call multiply_extfield_2bc(zkap_nd, Jr_del)
-                                     call multiply_extfield_2bc(zkap_pd, Jr_del)
-                                     del = del + calc_del_sep(zkap_nd,zkap_pd,sa,sc,sd,sb,bminus)
-                                     ! TR states
-                                     !zkap_nd = scalar_mult_extfield_2bc(Zkap_n_dir(g,rd,rb,nld,nlb,ibb), -1._dp)
-                                     !zkap_pd = scalar_mult_extfield_2bc(Zkap_p_dir(g,rd,rb,nld,nlb,ibb), -1._dp)
-                                     zkap_nd = Zkap_n_dir(g,rd,rb,nld,nlb,ibb)
-                                     zkap_pd = Zkap_p_dir(g,rd,rb,nld,nlb,ibb)
-                                     call calc_Jr(Jr_del,g,ra,-la, rc, lc, rb,-lb, rd, ld)
-                                     call multiply_extfield_2bc(zkap_nd, Jr_del)
-                                     call multiply_extfield_2bc(zkap_pd, Jr_del)
-                                     del = del + sign_db*calc_del_sep(zkap_nd,zkap_pd,sa,sc,-sd,-sb,bminus)
+                                  if (pblock) then
+                                     ! kappa_{b,dbar}
+                                     if (abs(la+lc-lb+ld-op%k) <= 1) then
+                                        zkap = Zkap_p(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr(Jr_del,g,ra,la, rc,lc, rb,lb, rd,-ld)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delp = delp + sd*calc_delp_sep(zkap,sa,sc,sb,-sd)
+                                     end if
+                                     ! kappa_{bbar,d}
+                                     if (abs(la+lc+lb-ld-op%k) <= 1) then
+                                        zkap = Zkap_p(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr(Jr_del,g,ra,la, rc,lc, rb,-lb, rd,ld)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delp = delp - sb*calc_delp_sep(zkap,sa,sc,-sb,sd)
+                                     end if
+                                  end if
+                                  if (mblock) then
+                                     ! kappa_{b,dbar}
+                                     if (abs(lb-ld-la-lc-op%k) <= 1) then
+                                        zkap = Zkap_m(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr(Jr_del,g,rb,lb, rd,-ld, ra,la, rc,lc)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delm = delm + sd*calc_delm_sep(zkap,sa,sc,sb,-sd)
+                                     end if
+                                     ! kappa_{bbar,d}
+                                     if (abs(-lb+ld-la-lc-op%k) <= 1) then
+                                        zkap = Zkap_m(g,rd,rb,nld,nlb,ibb)
+                                        call calc_Jr(Jr_del,g,rb,-lb, rd,ld, ra,la, rc,lc)
+                                        call multiply_extfield_2bc(zkap, Jr_del)
+                                        delm = delm - sb*calc_delm_sep(zkap,sa,sc,-sb,sd)
+                                     end if
                                   end if
                                enddo !ig
                             enddo !rd
@@ -727,11 +782,8 @@ contains
                    img = op%mat%ir2m(iba)
                    op%mat%elem(img-1 + nac) = sum(gam)
                 end if
-                if (dblock) then
-                   del = del*sign_a*sign_c
-                   imd = op%mat12%ir2m(iba)
-                   op%mat12%elem(imd-1 + nac) = sum(del)
-                end if
+                if (pblock) op%mat12%elem(op%mat12%ir2m(iba)-1 + nac) = sum(delp)*sign_a*sign_c
+                if (mblock) op%mat21%elem(op%mat21%ir2m(iba)-1 + nac) = sum(delm)*sign_a*sign_c
                 if (debug < 0) then
                    if (abs(sum(gam)) > 1e-16) then
                       nac = ina+(inc-1)*ida
@@ -790,21 +842,20 @@ contains
              isc = isstart(ibc)-1
              inc = itc_tr-isc
 
-             ! Setting dblock = False should skip everything related to del
-             ! except actually calculating the matrix elements.
-             if (use_del) then
-                 dblock = (op%mat12%ir2c(iba) == ibc) ! Are we in a non-zero block?
-             else
-                 dblock = .false.
-             end if
              gblock = (op%mat%ir2c(iba) == ibc) ! Are we in a non-zero block?
-             if (.not.gblock .and. .not.dblock) cycle
+             pblock = .false.; mblock = .false.
+             if (use_del) then
+                pblock = (op%mat12%ir2c(iba) == ibc)
+                mblock = (op%mat21%ir2c(iba) == ibc)
+             end if
+             if (.not.(gblock .or. pblock .or. mblock)) cycle
 
              sign_c = 1
              if (itc_tr > ntx .and. hns(itc) < 0) sign_c = -1
 
              gam1 = 0
-             del1 = 0
+             delp = 0
+             delm = 0
 
              ! Run over (b,d) to contract with density_db (Omega > 0)
              do itb = 1,ntx
@@ -822,13 +873,7 @@ contains
 
                    sdb = sb+sd
 
-                   if (ibd > nbx) then
-                      kblock = (ibd-nbx == ibb) ! kap is like V
-                   else
-                      kblock = (ibd+nbx == ibb) ! kap is like V
-                   end if
-                   rblock = (ibd == ibb) ! rho is block diagonal
-                   if (.not.rblock .and. .not.kblock) cycle
+                   if (ibd /= ibb) cycle ! rho is block diagonal, and so is kap(b,dbar)
 
                    ! Column major counter WITHIN the block
                    ! Note: idb and idd are equal for kap, since it connects blocks with same |Omega|
@@ -838,14 +883,14 @@ contains
 
                    rho_n = rmat(ndb,ibd)*0.5_dp! rho_db
                    rho_p = rmat(ndb,ibd+nbx)*0.5_dp
-                   kap_n = kmat(ndb,ibd) ! -2sb kappa_{d \bar{b}}
-                   kap_p = kmat(ndb,ibd+nbx)
+                   kap_p = kmat(ndb,merge(ibd,ibd+nbx,bminus)) ! kappa_{b \bar{d}}: n for beta-, p for beta+
+                   kap_m = kmat(ndb,merge(ibd+nbx,ibd,bminus)) !                    p for beta-, n for beta+
 
                    sign_db = 1
                    if (sdb == 0) sign_db = -1
 
                    do g = 1,nspatial
-                      if (gblock .and. rblock) then
+                      if (gblock) then
                          call calc_Jz(Jz_dir,g,za,zb,zc,zd)
                          call calc_Jz(Jz_exc,g,za,zb,zd,zc)
                          call calc_Jr(Jr_dir,g,ra,la, rb, lb, rc,lc, rd, ld)
@@ -862,16 +907,23 @@ contains
                          call multiply_extfield_2bc(Jz_exc, Jr_exc)
                          gam1 = gam1 + sign_db*calc_gam(Jz_dir,Jz_exc,sa,sc,-sd,-sb,rho_p,rho_n,bminus)
                       end if
-                      if (dblock .and. kblock .and. use_del) then
+                      if (pblock) then
                          call calc_Jz(Jz_del,g,za,zc,zb,zd)
-                         call calc_Jr(Jr_del,g,ra,la, rc,-lc, rb,lb, rd,-ld)
-                         call multiply_extfield_2bc(Jz_del, Jr_del)
-                         del1 = del1 + calc_del(Jz_del,sa,sc,sd,sb,kap_p,kap_n,bminus)
-                         ! TR states for (d,b) NOTE: (a,c) TR states ARE looped over, (d,b) are NOT
-                         call calc_Jz(Jz_del,g,za,zc,zb,zd)
-                         call calc_Jr(Jr_del,g,ra,la, rc,-lc, rb,-lb, rd,ld)
-                         call multiply_extfield_2bc(Jz_del, Jr_del)
-                         del1 = del1 + sign_db*calc_del(Jz_del,sa,sc,-sd,-sb,kap_p,kap_n,bminus)
+                         call calc_Jr(Jr_del,g,ra,la, rc,lc, rb,lb, rd,-ld)
+                         call multiply_extfield_2bc(Jr_del, Jz_del)
+                         delp = delp + sd*kap_p*calc_delp_sep(Jr_del,sa,sc,sb,-sd)
+                         call calc_Jr(Jr_del,g,ra,la, rc,lc, rb,-lb, rd,ld)
+                         call multiply_extfield_2bc(Jr_del, Jz_del)
+                         delp = delp - sb*kap_p*calc_delp_sep(Jr_del,sa,sc,-sb,sd)
+                      end if
+                      if (mblock) then
+                         call calc_Jz(Jz_del,g,zb,zd,za,zc)
+                         call calc_Jr(Jr_del,g,rb,lb, rd,-ld, ra,la, rc,lc)
+                         call multiply_extfield_2bc(Jr_del, Jz_del)
+                         delm = delm + sd*kap_m*calc_delm_sep(Jr_del,sa,sc,sb,-sd)
+                         call calc_Jr(Jr_del,g,rb,-lb, rd,ld, ra,la, rc,lc)
+                         call multiply_extfield_2bc(Jr_del, Jz_del)
+                         delm = delm - sb*kap_m*calc_delm_sep(Jr_del,sa,sc,-sb,sd)
                       end if
                    end do ! spatial terms g
                 end do ! d (row)
@@ -883,11 +935,8 @@ contains
                 img = op%mat%ir2m(iba)
                 op%mat%elem(img-1 + nac) = gam1
              end if
-             if (dblock) then
-                del1 = del1*sign_a*sign_c
-                imd = op%mat12%ir2m(iba)
-                op%mat12%elem(imd-1 + nac) = del1
-             end if
+             if (pblock) op%mat12%elem(op%mat12%ir2m(iba)-1 + nac) = sum(delp)*sign_a*sign_c
+             if (mblock) op%mat21%elem(op%mat21%ir2m(iba)-1 + nac) = sum(delm)*sign_a*sign_c
 
              if (debug < 0) then
                 if (abs(gam1) > 1e-16) then
@@ -915,12 +964,108 @@ contains
    call reorder_blockmatrix_basis(op%mat, new_order, 'a')
    call reorder_gamdel_basis(op%gam, op%mat, new_order, 'a')
    if (use_del) then
+      call reorder_gamdel_basis(op%del12, op%mat12, new_order, 'a')
+      call reorder_gamdel_basis(op%del21, op%mat21, new_order, 'a')
       call reorder_blockmatrix_basis(op%mat12, new_order, 'a')
-      call reorder_gamdel_basis(op%del, op%mat, new_order, 'a')
+      call reorder_blockmatrix_basis(op%mat21, new_order, 'a')
    end if
 #endif
 #endif
 
   end subroutine effective_2bc_extfield
+
+  !------------------------------------------------------------------------------
+  !> Add the pairing fields of the contact current to op%mat12 and op%mat21.
+  !>
+  !> For the mean field, the contact current is the GT operator times the density. For the pairing
+  !> field, two like nucleons at the same point are in a spin singlet, kappa(rs,rs') = (i sigma_y)_{ss'}
+  !> kappa(r) with kappa(r) = kappa(r up, r down). On a singlet both spin structures in the current
+  !> reduce to sigma of one nucleon, and the result again depends only on cd = d1 + 2*d2:
+  !>
+  !>    Delta(+)_ac = 4*caux*cd * int phi_a^* phi_c^* (sigma_K i sigma_y)_{sa,sc} kappa(r)
+  !>    Delta(-)_ac = 4*caux*cd * int phi_a   phi_c   (i sigma_y sigma_K)_{sa,sc} kappa(r)
+  !>
+  !> with kappa(r) of the species destroyed for Delta(+), and of the species created for Delta(-).
+  !------------------------------------------------------------------------------
+  subroutine contact_2bc_pairing(op)
+    use type_extfield
+    use type_extfield_2bc, only : caux, cd, init_extfield_2bc_type
+    use hfb_solution, only : wf, wdcori, nl, ns, nghl, kmat, nbx, new_order
+    use type_blockmatrix, only : blockmatrix, nb, db, isstart
+
+    implicit none
+    type(external_field), intent(inout) :: op
+
+    real(dp), parameter :: isy(2,2) = reshape((/0.0_dp,-1.0_dp, 1.0_dp,0.0_dp/), (/2,2/)) ! spin 1=up, 2=down
+    real(dp), parameter :: cr2 = sqrt(2.0_dp)
+    real(dp) :: sigk(2,2), kap_r(nghl)
+    integer  :: ibq
+
+    call init_extfield_2bc_type(.false.)
+    if (abs(cd) < 1e-10_dp) return
+
+    ! Spherical component K of sigma
+    sigk = 0
+    select case (op%k)
+       case ( 0); sigk(1,1) =  1.0_dp; sigk(2,2) = -1.0_dp
+       case ( 1); sigk(1,2) = -cr2
+       case (-1); sigk(2,1) =  cr2
+    end select
+
+    ibq = merge(0, nbx, op%beta_minus)   ! Offset in kmat of the species destroyed
+    kap_r = local_kappa(ibq)
+    call add_matrix_elements(op%mat12, matmul(sigk, isy))
+    kap_r = local_kappa(nbx-ibq)         ! Species created
+    call add_matrix_elements(op%mat21, matmul(isy, sigk))
+
+  contains
+
+    ! kappa(r up, r down). The +Omega and -Omega states give the same contribution for spin up and down.
+    function local_kappa(ib0) result(k)
+      integer, intent(in) :: ib0
+      real(dp) :: k(nghl)
+      integer :: ib, i, j, i1, j1, i0
+      k = 0
+      do ib=1, nb/2
+         i0 = isstart(ib) - 1
+         do j=1, db(ib)
+            do i=1, db(ib)
+               if (ns(i0+i) /= ns(i0+j)) cycle
+               i1 = i; j1 = j
+#ifdef USE_HBLAS
+#if USE_HBLAS==1
+               i1 = new_order(i0+i) - i0; j1 = new_order(i0+j) - i0 ! kmat has the original order
+#endif
+#endif
+               k = k + kmat(i1+(j1-1)*db(ib), ib0+ib)*wf(:,i0+i)*wf(:,i0+j)
+            end do
+         end do
+      end do
+      k = k*wdcori ! strip the integration weights
+    end function local_kappa
+
+    subroutine add_matrix_elements(mat, spin)
+      type(blockmatrix), intent(inout) :: mat
+      real(dp), intent(in) :: spin(2,2)
+      integer :: ib, ic, i, j, ia1, ic1
+      real(dp) :: s
+      do ib=1, nb
+         ic = mat%ir2c(ib)
+         if (ic == 0) cycle
+         do j=1, db(ic)
+            ic1 = isstart(ic) - 1 + j
+            do i=1, db(ib)
+               ia1 = isstart(ib) - 1 + i
+               if (nl(ia1)+nl(ic1) /= 0) cycle
+               s = spin(merge(1,2,ns(ia1)>0), merge(1,2,ns(ic1)>0))
+               if (s == 0.0_dp) cycle
+               mat%elem(mat%ir2m(ib)-1 + i+(j-1)*db(ib)) = mat%elem(mat%ir2m(ib)-1 + i+(j-1)*db(ib)) &
+                  + 4.0_dp*caux*cd*s*sum(wf(:,ia1)*wf(:,ic1)*kap_r)
+            end do
+         end do
+      end do
+    end subroutine add_matrix_elements
+
+  end subroutine contact_2bc_pairing
 
 end module pnfam_extfield_2bc

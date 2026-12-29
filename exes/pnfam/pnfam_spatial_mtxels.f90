@@ -66,9 +66,9 @@ module pnfam_spatial_mtxels
    real(pr), allocatable, dimension(:,:,:,:,:), private, target :: ME1Dz, ME1Dr
    real(pr), allocatable, dimension(:,:,:,:,:), private, target :: ME1Dr_10, ME1Dr_20, ME1Dr_11, ME1Dr_12, ME1Dr_01, ME1Dr_02
 
-   ! Precomputed radial matrix elements without momentum operators (px=0). They depend only on the
-   ! radial quantum numbers, so the 2BC contraction can look them up instead of recomputing them for
-   ! every pair of z quantum numbers and every spin combination. See build_radial_table.
+   ! Precomputed radial matrix elements. They depend only on the radial quantum numbers, so the 2BC
+   ! contraction can look them up instead of recomputing them for every pair of z quantum numbers and
+   ! every spin combination. See build_radial_table.
    real(pr), parameter, private :: radtab_max_gb = 16.0_pr !< Larger tables are not built (falls back to direct sums)
    logical, private :: use_radtab = .false.
    integer(ipr), private :: radtab_nmax = -1 !< Largest 2n+|l| in the table
@@ -77,10 +77,14 @@ module pnfam_spatial_mtxels
    integer(ipr), allocatable, private :: radtab_n(:), radtab_l(:) !< (n,l) of a state index
    integer(8),   allocatable, private :: radtab_start(:,:,:,:) !< Position before (chan,i,j,k,nl=0), -1 if not stored
    real(pr),     allocatable, private :: radtab(:,:)          !< Matrix elements (gaussian, position)
-   ! Channels: change in angular momentum li+lj-lk-ll and number of x derivatives
+   ! Channels without momentum: change in angular momentum li+lj-lk-ll and number of x derivatives
    integer(ipr), parameter, private :: nchan = 6
    integer(ipr), parameter, private :: chan_dl(nchan) = (/0,0,1,-1,2,-2/)
    integer(ipr), parameter, private :: chan_dx(nchan) = (/0,2,1, 1,2, 2/)
+   ! Channels with the K component of the momentum of particle 1 (only for K=+/-1 and with P terms).
+   ! They are nchan+1+m with change in angular momentum m*K, m=0,1,2. See MatrixElement_pdGr.
+   integer(ipr), parameter, private :: npchan = 3
+   integer(ipr), private :: radtab_kp = 0 !< K of the momentum in the table (0 = not in the table)
 
    !! Transforms for storing matrix elements in 1D arrays
    !integer, Public, allocatable :: Zblock(:,:,:,:) !< Indices corresponding to non-zero and different axial matrix elements
@@ -226,20 +230,23 @@ contains
    end subroutine
 
    !------------------------------------------------------------------------------
-   !> Precompute the radial matrix elements <i,j|V|k,l> of MatrixElement_radx with px=0,
-   !> for all gaussians and all states with 2n+|l| <= nmax which are needed for the
-   !> K component k_op of the current. Must be called after prep_gaussian.
+   !> Precompute the radial matrix elements <i,j|V|k,l> of MatrixElement_radx with px=0
+   !> (and of MatrixElement_pdGr, if the P terms are used), for all gaussians and all states
+   !> with 2n+|l| <= nmax which are needed for the K component k_op of the current. Must be
+   !> called after prep_gaussian.
    !>
    !> The table is shared by all threads. If it would be larger than radtab_max_gb it is
-   !> not built, and MatrixElement_radx does the sums directly (same results, but slower).
+   !> built without the P terms, or if that is still too large, not at all. The sums are then
+   !> done directly (same results, but slower).
    !------------------------------------------------------------------------------
-   subroutine build_radial_table(k_op, nmax)
+   recursive subroutine build_radial_table(k_op, nmax, p_terms)
      use pnfam_logger
      implicit none
      integer(ipr), intent(in) :: k_op !< K of the external field (-1,0,1)
      integer(ipr), intent(in) :: nmax !< Maximum of 2n+|l| in the basis
+     logical, intent(in) :: p_terms   !< Include the matrix elements with momentum operators
 
-     integer(ipr) :: n,l,i,j,k,ll,ic,ierr
+     integer(ipr) :: n,l,i,j,k,ll,ic,ierr,nch,dl
      integer(8) :: ntot
      real(pr) :: size_gb
      character(len=160) :: msg
@@ -267,18 +274,30 @@ contains
         end do
      end do
 
+     ! For K=0 the momentum acts only on z, so there are no radial matrix elements with momentum
+     nch = nchan
+     if (p_terms .and. k_op /= 0) then
+        radtab_kp = k_op
+        nch = nchan + npchan
+     end if
+
      ! Given (i,j,k) and the channel, ll is fixed and only nl is left to run over
-     allocate(radtab_start(nchan,radtab_nst,radtab_nst,radtab_nst))
+     allocate(radtab_start(nch,radtab_nst,radtab_nst,radtab_nst))
      radtab_start = -1
      ntot = 0
      do k=1,radtab_nst
         do j=1,radtab_nst
            do i=1,radtab_nst
-              do ic=1,nchan
-                 ! The derivatives in the current only change l by 0,K or 2K (or 0,+/-1 for K=0)
-                 if (k_op==0 .and. abs(chan_dl(ic))==2) cycle
-                 if (k_op/=0 .and. chan_dl(ic)*k_op < 0) cycle
-                 ll = radtab_l(i) + radtab_l(j) - radtab_l(k) - chan_dl(ic)
+              do ic=1,nch
+                 if (ic <= nchan) then
+                    dl = chan_dl(ic)
+                    ! The derivatives in the current only change l by 0,K or 2K (or 0,+/-1 for K=0)
+                    if (k_op==0 .and. abs(dl)==2) cycle
+                    if (k_op/=0 .and. dl*k_op < 0) cycle
+                 else
+                    dl = (ic-nchan-1)*k_op
+                 end if
+                 ll = radtab_l(i) + radtab_l(j) - radtab_l(k) - dl
                  if (abs(ll) > nmax) cycle
                  radtab_start(ic,i,j,k) = ntot
                  ntot = ntot + (nmax-abs(ll))/2 + 1
@@ -291,9 +310,15 @@ contains
      ierr = 0
      if (size_gb <= radtab_max_gb) allocate(radtab(nY0,ntot), stat=ierr)
      if (size_gb > radtab_max_gb .or. ierr /= 0) then
-        write(msg,'(A,F8.2,A)') "  * Radial matrix element table not used (would need ", size_gb, " GB)"
-        call writelog(msg)
-        call free_radial_table
+        if (radtab_kp /= 0) then
+           write(msg,'(A,F8.2,A)') "  * Radial matrix element table with P terms not used (would need ", size_gb, " GB)"
+           call writelog(msg)
+           call build_radial_table(k_op, nmax, .false.)
+        else
+           write(msg,'(A,F8.2,A)') "  * Radial matrix element table not used (would need ", size_gb, " GB)"
+           call writelog(msg)
+           call free_radial_table
+        end if
         return
      end if
      write(msg,'(A,F8.2,A)') "  * Tabulating radial matrix elements (", size_gb, " GB)..."
@@ -310,6 +335,7 @@ contains
    subroutine free_radial_table
      implicit none
      use_radtab = .false.
+     radtab_kp = 0
      radtab_nmax = -1
      radtab_nst = 0
      if (allocated(radtab_ix))    deallocate(radtab_ix)
@@ -320,72 +346,49 @@ contains
    end subroutine free_radial_table
 
    !------------------------------------------------------------------------------
-   !> Same sums as in MatrixElement_radx, but the sums over (nyi,nyj) are the same for all
-   !> states k,l in a pair of shells (2n+|l| = shk, shl), so they are only done once per pair.
+   !> Same sums as in MatrixElement_radx (MatrixElement_pdGr), but the sums over (nyi,nyj) are
+   !> the same for all states k,l in a pair of shells (2n+|l| = shk, shl), so they are only done
+   !> once per pair.
    !------------------------------------------------------------------------------
    subroutine fill_radial_table
      implicit none
-     integer(ipr) :: i,j,k,l,ik,il,shi,shj,shk,shl,nyi,nyj,nyk,nyl,dx,dl,ic,g
-     real(pr) :: cij
-     real(pr) :: t(nY0,0:radtab_nmax,0:radtab_nmax), tk(nY0), v(nY0)
-     real(pr), dimension(:,:,:,:,:), pointer, contiguous :: ME1Dx
+     integer(ipr) :: i,j,shk,shl,dx,shell_sum
+     real(pr) :: t(nY0,0:radtab_nmax,0:radtab_nmax)
 
-!$OMP PARALLEL DO COLLAPSE(2) SCHEDULE(DYNAMIC) DEFAULT(SHARED) &
-!$OMP& PRIVATE(i,j,k,l,ik,il,shi,shj,shk,shl,nyi,nyj,nyk,nyl,dx,dl,ic,g,cij,t,tk,v,ME1Dx)
+!$OMP PARALLEL DO COLLAPSE(2) SCHEDULE(DYNAMIC) DEFAULT(SHARED) PRIVATE(i,j,shk,shl,dx,shell_sum,t)
      do j=1,radtab_nst
         do i=1,radtab_nst
-           shi = 2*radtab_n(i) + abs(radtab_l(i))
-           shj = 2*radtab_n(j) + abs(radtab_l(j))
            do shk=0,radtab_nmax
               do shl=0,radtab_nmax
+                 shell_sum = 2*radtab_n(i)+abs(radtab_l(i)) + 2*radtab_n(j)+abs(radtab_l(j)) + shk + shl
+
+                 ! No momentum
                  do dx=0,2
                     ! Reflection symmetry
-                    if (mod(shi+shj+shk+shl+dx,2) /= 0) cycle
-                    select case(dx)
-                       case(0); ME1Dx => ME1Dr
-                       case(1); ME1Dx => ME1Dr_10
-                       case(2); ME1Dx => ME1Dr_20
-                    end select
-
-                    ! Sum over nyi,nyj
+                    if (mod(shell_sum+dx,2) /= 0) cycle
                     t = 0
-                    do nyi=0,shi
-                       do nyj=0,shj
-                          cij = Cp2c(radtab_n(i),radtab_l(i),nyi)*Cp2c(radtab_n(j),radtab_l(j),nyj)
-                          do nyk=0,shk
-                             do nyl=mod(nyi+nyj+nyk,2),shl,2
-                                do g=1,nY0
-                                   t(g,nyl,nyk) = t(g,nyl,nyk) &
-                                      + radx_sign(nyi,nyj,nyk,nyl)*cij &
-                                      *ME1Dx(g,shi-nyi,shj-nyj,shk-nyk,shl-nyl) &
-                                      *ME1Dr(g,nyi,nyj,nyk,nyl)
-                                end do
-                             end do
-                          end do
-                       end do
-                    end do
-
-                    ! Sum over nyk,nyl for all states in the shells: l = -N,-N+2,...,N
-                    do ik=0,shk
-                       k = radtab_ix((shk-abs(2*ik-shk))/2, 2*ik-shk)
-                       do il=0,shl
-                          l = radtab_ix((shl-abs(2*il-shl))/2, 2*il-shl)
-                          dl = radtab_l(i) + radtab_l(j) - radtab_l(k) - radtab_l(l)
-                          ic = radial_channel(dl,dx)
-                          if (ic == 0) cycle
-                          if (radtab_start(ic,i,j,k) < 0) cycle
-                          v = 0
-                          do nyk=0,shk
-                             tk = 0
-                             do nyl=0,shl
-                                tk = tk + Cp2c(radtab_n(l),radtab_l(l),nyl)*t(:,nyl,nyk)
-                             end do
-                             v = v + Cp2c(radtab_n(k),radtab_l(k),nyk)*tk
-                          end do
-                          radtab(:,radtab_start(ic,i,j,k)+radtab_n(l)+1) = v
-                       end do
-                    end do
+                    select case(dx)
+                       case(0); call radtab_sum_ij(i,j,shk,shl, ME1Dr,    ME1Dr, 0, 1.0_pr, t)
+                       case(1); call radtab_sum_ij(i,j,shk,shl, ME1Dr_10, ME1Dr, 0, 1.0_pr, t)
+                       case(2); call radtab_sum_ij(i,j,shk,shl, ME1Dr_20, ME1Dr, 0, 1.0_pr, t)
+                    end select
+                    call radtab_store(i,j,shk,shl, 0, dx, t)
                  end do
+
+                 ! Momentum of particle 1. The terms are explained in MatrixElement_pdGr
+                 if (radtab_kp == 0) cycle
+                 if (mod(shell_sum,2) == 0) then
+                    t = 0
+                    call radtab_sum_ij(i,j,shk,shl, ME1Dr_11, ME1Dr, 0, 1.0_pr, t)
+                    call radtab_store(i,j,shk,shl, nchan+3, 0, 2.0_pr*t)
+                    t = -t
+                    call radtab_sum_ij(i,j,shk,shl, ME1Dr_10, ME1Dr_01, 1, real(radtab_kp,pr), t)
+                    call radtab_store(i,j,shk,shl, nchan+1, 0, t)
+                 else
+                    t = 0
+                    call radtab_sum_ij(i,j,shk,shl, ME1Dr_01, ME1Dr, 0, -radtab_kp*cr2, t)
+                    call radtab_store(i,j,shk,shl, nchan+2, 0, t)
+                 end if
               end do
            end do
         end do
@@ -393,6 +396,75 @@ contains
 !$OMP END PARALLEL DO
 
    end subroutine fill_radial_table
+
+   !------------------------------------------------------------------------------
+   !> Add the sum over nyi,nyj for the states i,j and all k,l in the shells shk,shl to t(g,nyl,nyk).
+   !> odd_y=1 if the y matrix element is odd under reflection (0 if it is even)
+   !------------------------------------------------------------------------------
+   subroutine radtab_sum_ij(i,j,shk,shl,Mx,My,odd_y,coef,t)
+     implicit none
+     integer(ipr), intent(in) :: i,j,shk,shl,odd_y
+     real(pr), allocatable, intent(in) :: Mx(:,:,:,:,:), My(:,:,:,:,:) !< (allocatable to keep the lower bounds)
+     real(pr), intent(in) :: coef
+     real(pr), intent(inout) :: t(nY0,0:radtab_nmax,0:radtab_nmax)
+     integer(ipr) :: shi,shj,nyi,nyj,nyk,nyl,g
+     real(pr) :: cij, cs
+
+     shi = 2*radtab_n(i) + abs(radtab_l(i))
+     shj = 2*radtab_n(j) + abs(radtab_l(j))
+     do nyi=0,shi
+        do nyj=0,shj
+           cij = coef*Cp2c(radtab_n(i),radtab_l(i),nyi)*Cp2c(radtab_n(j),radtab_l(j),nyj)
+           do nyk=0,shk
+              do nyl=mod(nyi+nyj+nyk+odd_y,2),shl,2
+                 cs = cij*radx_sign(nyi,nyj,nyk,nyl)
+                 do g=1,nY0
+                    t(g,nyl,nyk) = t(g,nyl,nyk) + cs*Mx(g,shi-nyi,shj-nyj,shk-nyk,shl-nyl)*My(g,nyi,nyj,nyk,nyl)
+                 end do
+              end do
+           end do
+        end do
+     end do
+
+   end subroutine radtab_sum_ij
+
+   !------------------------------------------------------------------------------
+   !> Do the sum over nyk,nyl for all states k,l in the shells (l = -N,-N+2,...,N) and store the
+   !> result in channel pchan, or if that is 0 in the channel without momentum with dx derivatives
+   !------------------------------------------------------------------------------
+   subroutine radtab_store(i,j,shk,shl,pchan,dx,t)
+     implicit none
+     integer(ipr), intent(in) :: i,j,shk,shl,pchan,dx
+     real(pr), intent(in) :: t(nY0,0:radtab_nmax,0:radtab_nmax)
+     integer(ipr) :: k,l,ik,il,nyk,nyl,dl,ic
+     real(pr) :: tk(nY0), v(nY0)
+
+     do ik=0,shk
+        k = radtab_ix((shk-abs(2*ik-shk))/2, 2*ik-shk)
+        do il=0,shl
+           l = radtab_ix((shl-abs(2*il-shl))/2, 2*il-shl)
+           dl = radtab_l(i) + radtab_l(j) - radtab_l(k) - radtab_l(l)
+           if (pchan == 0) then
+              ic = radial_channel(dl,dx)
+              if (ic == 0) cycle
+           else
+              ic = pchan
+              if (dl /= (ic-nchan-1)*radtab_kp) cycle
+           end if
+           if (radtab_start(ic,i,j,k) < 0) cycle
+           v = 0
+           do nyk=0,shk
+              tk = 0
+              do nyl=0,shl
+                 tk = tk + Cp2c(radtab_n(l),radtab_l(l),nyl)*t(:,nyl,nyk)
+              end do
+              v = v + Cp2c(radtab_n(k),radtab_l(k),nyk)*tk
+           end do
+           radtab(:,radtab_start(ic,i,j,k)+radtab_n(l)+1) = v
+        end do
+     end do
+
+   end subroutine radtab_store
 
    !> Table channel for a change dl of angular momentum and dx derivatives (0 = not tabulated)
    pure integer(ipr) function radial_channel(dl,dx) result(ic)
@@ -404,11 +476,12 @@ contains
      ic = 0
    end function radial_channel
 
-   !> (-1)**(nyi+nyj+(nyi+nyj+nyk+nyl)/2), without evaluating a power
+   !> The phase i**m with m = nyi+nyj-nyk-nyl, without evaluating a power: the real part
+   !> if m is even, and the imaginary part if m is odd
    pure real(pr) function radx_sign(nyi,nyj,nyk,nyl) result(sgn)
      implicit none
      integer(ipr), intent(in) :: nyi,nyj,nyk,nyl
-     sgn = real(1 - 2*mod(nyi+nyj+(nyi+nyj+nyk+nyl)/2, 2), pr)
+     sgn = real(1 - 2*(modulo(nyi+nyj-nyk-nyl, 4)/2), pr)
    end function radx_sign
 
    !------------------------------------------------------------------------------
@@ -507,7 +580,7 @@ contains
      integer(ipr),intent(in) :: dip   !> 0 = ignore, 1,2=change di to 2i pi(x_dip)
      real(pr) :: Vr !< Real matrix element (V_{ijkl})_{r,phi}
 
-     integer(ipr) :: p, check, i
+     integer(ipr) :: check, i
 
      ! Check inputs
      do i=1,2
@@ -529,49 +602,140 @@ contains
      ! Wigner-Eckart selection rule (<i,j| didjG |k,l> ~ <i,j|di,dj,k,l> so i+j = k+l+di+dj)
      if (-li-lj+lk+ll+di+dj /= 0) return
 
-     ! If di --> pi, reduce number d by 1, use dip=(0,1,2) for p part
-     if (dip/=0) then
-        p = 1
-     else
-        p = 0
-     end if
+     ! Radial component of the momentum: p+d+, p-d-, p+d-, p-d+, p+d0, p-d0
+     if (dip/=0 .and. di/=0) then
+        Vr = MatrixElement_pdGr(ni,li,nj,lj,nk,lk,nl,ll,mu,di,dj,dip)
 
-     ! p0d0 = [1]_r * [pz dz]_z
-     if (di==0 .and. dj==0) then
+     ! d0d0 = [1]_r * [dz dz]_z, or p0d0 = [1]_r * [pz dz]_z
+     else if (di==0 .and. dj==0) then
         Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,0,0)
 
-     ! p+d+ = [1/2(pxdx-pydy+ipxdy+ipydx)]_r * [1]_z
-     ! p-d- = [1/2(pxdx-pydy-ipxdy-ipydx)]_r * [1]_z
-     ! With selection rule equals 1/2(4*pxdx)
+     ! d+d+ = [1/2(dxdx-dydy+2i dxdy)]_r * [1]_z
+     ! d-d- = [1/2(dxdx-dydy-2i dxdy)]_r * [1]_z
+     ! With selection rule equals 1/2(4*dxdx)
      else if (abs(di+dj)==2) then
-        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,2-p, dip)*(2.0_pr)
+        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,2,0)*(2.0_pr)
 
-     ! p+d0 = [-1/sqrt(2)(px+ipy)]_r * [dz]_z
-     ! d+p0 = [-1/sqrt(2)(dx+idy)]_r * [pz]_z
-     ! With selection rule equals -1/sqrt(2)(2*px)
-     ! p-d0 = [+1/sqrt(2)(px-ipy)]_r * [dz]_z
-     ! d-p0 = [+1/sqrt(2)(dx-idy)]_r * [pz]_z
-     ! With selection rule equals +1/sqrt(2)(2*px)
+     ! d+d0 = [-1/sqrt(2)(dx+idy)]_r * [dz]_z, or d+p0 with [pz]_z
+     ! With selection rule equals -1/sqrt(2)(2*dx)
+     ! d-d0 = [+1/sqrt(2)(dx-idy)]_r * [dz]_z, or d-p0 with [pz]_z
+     ! With selection rule equals +1/sqrt(2)(2*dx)
      else if (abs(di+dj)==1) then
-        ! ** r is only affected by d-->p if j==0.
-        if (dj==0) then
-           Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,1-p, dip)*(-(di+dj)*cr2)
-        else
-           Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,1, 0)*(-(di+dj)*cr2)
-        end if
+        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,1,0)*(-(di+dj)*cr2)
 
-     ! p+d- = [-1/2(pxdx+pydy+ipydx-ipxdy)]_r * [1]_z
-     ! p-d+ = [-1/2(pxdx+pydy-ipydx+ipxdy)]_r * [1]_z
-     ! With selection rule equals -1/2(2*dx^2) or with p, -1/2(2pxdx - 2Im(pydx))
+     ! d+d- = [-1/2(dxdx+dydy)]_r * [1]_z
+     ! With selection rule equals -1/2(2*dx^2)
      else if (di+dj==0) then
-        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,2-p, dip)*(-1.0_pr)
-        if (dip/=0) then
-           Vr = Vr + real(aimag(MatrixElement_rad_cmplx(ni,li,nj,lj,nk,lk,nl,ll,mu,1,0,0,dip)),pr)
-        end if
+        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,2,0)*(-1.0_pr)
 
      end if
 
    end function MatrixElement_ddGr
+
+   !------------------------------------------------------------------------------
+   !> Part of MatrixElement_ddGr with a radial component of the momentum, di=+1 or -1:
+   !> [2i p_di(x_dip) d_dj]_r, for matrix elements which obey the selection rule
+   !> li+lj-lk-ll = di+dj. With the notation of MatrixElement_radx (px stands for 2i px):
+   !>
+   !> p+d0 = [-1/sqrt(2)(px+ipy)]_r * [dz]_z                  equals -1/sqrt(2)(2*px)
+   !> p-d0 = [+1/sqrt(2)(px-ipy)]_r * [dz]_z                  equals +1/sqrt(2)(2*px)
+   !> p+d+ = [ 1/2(pxdx-pydy+ipxdy+ipydx)]_r * [1]_z          equals 1/2(4*pxdx)
+   !> p-d- = [ 1/2(pxdx-pydy-ipxdy-ipydx)]_r * [1]_z          equals 1/2(4*pxdx)
+   !> p+d- = [-1/2(pxdx+pydy+ipydx-ipxdy)]_r * [1]_z          equals -pxdx + Im(pydx)
+   !> p-d+ = [-1/2(pxdx+pydy-ipydx+ipxdy)]_r * [1]_z          equals -pxdx - Im(pydx)
+   !>
+   !> The result is taken from the table if possible. This only has the momentum of particle 1.
+   !> Exchanging the particles gives that of particle 2, with a minus sign if there is a
+   !> derivative in x or y, because this acts on a function of x1-x2 or y1-y2.
+   !------------------------------------------------------------------------------
+   function MatrixElement_pdGr(ni,li,nj,lj,nk,lk,nl,ll,mu,di,dj,dip) result(Vr)
+     implicit none
+     integer(ipr),intent(in) :: ni,nj,nk,nl !< radial principal quantum numbers
+     integer(ipr),intent(in) :: li,lj,lk,ll !< radial orbital quantum numbers
+     integer(ipr),intent(in) :: mu    !< Gaussian width
+     integer(ipr),intent(in) :: di,dj !< Components of p and d
+     integer(ipr),intent(in) :: dip   !< 1,2 = momentum of particle 1,2
+     real(pr) :: Vr
+
+     integer(ipr) :: ic
+     integer(8) :: pos
+
+     ! Look up the matrix element if it is in the table
+     if (use_radtab .and. di==radtab_kp) then
+        if (max(2*ni+abs(li),2*nj+abs(lj),2*nk+abs(lk),2*nl+abs(ll)) <= radtab_nmax) then
+           ic = nchan + 1 + (di+dj)*di
+           if (dip==1) then
+              pos = radtab_start(ic,radtab_ix(ni,li),radtab_ix(nj,lj),radtab_ix(nk,lk))
+              if (pos >= 0) then
+                 Vr = radtab(mu,pos+nl+1)
+                 return
+              end if
+           else
+              pos = radtab_start(ic,radtab_ix(nj,lj),radtab_ix(ni,li),radtab_ix(nl,ll))
+              if (pos >= 0) then
+                 Vr = radtab(mu,pos+nk+1)
+                 if (dj/=0) Vr = -Vr
+                 return
+              end if
+           end if
+        end if
+     end if
+
+     if (dj==0) then
+        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,0,dip)*(-di*cr2)
+     else if (dj==di) then
+        Vr = MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,1,dip)*2.0_pr
+     else
+        Vr = -MatrixElement_radx(ni,li,nj,lj,nk,lk,nl,ll,mu,1,dip) &
+             +di*MatrixElement_dxpy(ni,li,nj,lj,nk,lk,nl,ll,mu,dip)
+     end if
+
+   end function MatrixElement_pdGr
+
+   !------------------------------------------------------------------------------
+   !> Imaginary part of the matrix element of dx * 2i py(x_dip), whose real part is zero.
+   !> Same as aimag(MatrixElement_rad_cmplx(...,mu,1,0,0,dip)), but much faster.
+   !------------------------------------------------------------------------------
+   function MatrixElement_dxpy(ni,li,nj,lj,nk,lk,nl,ll,mu,dip) result(Vi)
+     implicit none
+     integer(ipr),intent(in) :: ni,nj,nk,nl !< radial principal quantum numbers
+     integer(ipr),intent(in) :: li,lj,lk,ll !< radial orbital quantum numbers
+     integer(ipr),intent(in) :: mu    !< Gaussian width
+     integer(ipr),intent(in) :: dip   !< 1,2 = momentum of particle 1,2
+     real(pr) :: Vi
+
+     integer(ipr) :: shi,shj,shk,shl,nyi,nyj,nyk,nyl
+     real(pr) :: Cij, sgn, Vl
+     real(pr), dimension(:,:,:,:,:), pointer :: ME1Dy
+
+     if (dip==1) then
+        ME1Dy => ME1Dr_01
+     else
+        ME1Dy => ME1Dr_02
+     end if
+
+     shi = 2*ni+abs(li); shj = 2*nj+abs(lj); shk = 2*nk+abs(lk); shl = 2*nl+abs(ll)
+     Vi = 0
+     do nyi = 0,shi
+        do nyj = 0,shj
+           Cij = Cp2c(ni,li,nyi)*Cp2c(nj,lj,nyj)
+           do nyk = 0,shk
+              Vl = 0
+              ! Only odd sums contribute. The sign alternates with nyl.
+              nyl = mod(nyi+nyj+nyk+1,2)
+              sgn = radx_sign(nyi,nyj,nyk,nyl)
+              do nyl = mod(nyi+nyj+nyk+1,2),shl,2
+                 Vl = Vl + sgn*Cp2c(nl,ll,nyl) &
+                      *ME1Dr_10(mu,shi-nyi,shj-nyj,shk-nyk,shl-nyl) &
+                      *ME1Dy(mu,nyi,nyj,nyk,nyl)
+                 sgn = -sgn
+              end do
+              Vi = Vi + Cij*Cp2c(nk,lk,nyk)*Vl
+           end do
+        end do
+     end do
+
+   end function MatrixElement_dxpy
 
    !------------------------------------------------------------------------------
    !> Similar to MatrixElement_rad_cmplx, but restricted to dy,py=0. Results are consequently

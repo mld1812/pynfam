@@ -509,7 +509,7 @@ Contains
     write(lwou) 'extf_2bc'
     write(lwou) use_hblas
     write(lwou) two_body_current_mode
-    write(lwou) merge(1,0,two_body_current_usep)
+    write(lwou) merge(2,0,two_body_current_usep) ! 0 = no P terms, 2 = with P terms (1 = P terms with the old, wrong sign)
     write(lwou) two_body_current_lecs
     write(lwou) nb, dqp, fnxy, fnxy12
     write(lwou) f%label
@@ -530,18 +530,12 @@ Contains
        write(lwou) f%gam%cpe
     end if
     if (fnxy12 > 0) then
-       call strip_gamdel_lecs(f%del, c3used, c4used)
-       write(lwou) f%del%c3d
-       write(lwou) f%del%c3e
-       write(lwou) f%del%c4d
-       write(lwou) f%del%c4e
-       if (two_body_current_usep) then
-          write(lwou) f%del%cpd
-          write(lwou) f%del%cpe
-       end if
+       call write_del(f%del12)
+       call write_del(f%del21)
     end if
     call deallocate_gamdel(f%gam)
-    call deallocate_gamdel(f%del)
+    call deallocate_gamdel(f%del12)
+    call deallocate_gamdel(f%del21)
 
     write(lwou) nxterms
     !If (nxterms > 0) Then
@@ -558,6 +552,17 @@ Contains
     !End If
 
     Close(lwou)
+
+  contains
+
+    ! Pairing fields have no separate exchange part
+    subroutine write_del(del)
+       type(gamdel_2bc), intent(inout) :: del
+       call strip_gamdel_lecs(del, c3used, c4used)
+       write(lwou) del%c3d
+       write(lwou) del%c4d
+       if (two_body_current_usep) write(lwou) del%cpd
+    end subroutine write_del
 
   End Subroutine write_tbc
 
@@ -606,18 +611,18 @@ Contains
           !   - tbc_mode, 3rd digit doesn't matter b/c gam and del are stored separately
           Read(lwin,Err=101,End=101) use_hblas_r ! If mismatch, could just reorder... (not implemented yet)
           Read(lwin,Err=101,End=101) tbc_mode_r  ! If mismatch, doesn't matter, see above
-          Read(lwin,Err=101,End=101) tbc_usep_r  ! If mismatch, NEED RERUN only if yes and not in file
+          Read(lwin,Err=101,End=101) tbc_usep_r  ! NEED RERUN only if yes and not in file, or in file with the old sign (1)
           Read(lwin,Err=101,End=101) tbc_lecs_r  ! If mismatch, doesn't matter, uses new ones
 
           if (use_hblas_r /= use_hblas .or. &
-              (tbc_usep_r==0 .and. two_body_current_usep)) then
+              (tbc_usep_r/=2 .and. two_body_current_usep)) then
              iexit = 1
           end if
 
           ! Matrix structure
           Read(lwin,Err=101,End=101) nb_r, dqp_r, nxy_r, nxy12_r
           if (nb_r /= nb .or. dqp_r /= dqp .or.&
-              nxy_r /= fnxy .or. nxy12_r /= fnxy12) then
+              nxy_r /= fnxy .or. (fnxy12 > 0 .and. nxy12_r /= fnxy12)) then ! Extra pairing fields are ignored
              iexit = 1
           end if
 
@@ -646,6 +651,10 @@ Contains
              Read(lwin,Err=101,End=101) gam_r%cpd
              Read(lwin,Err=101,End=101) gam_r%cpe
           end if
+          if (.not. two_body_current_usep) then
+             gam_r%cpd = 0
+             gam_r%cpe = 0
+          end if
           if (nxy_r == fnxy) then
              call mult_gamdel_lecs(gam_r, c3new, c4new)
              if (f%use_2bc(2)==5) then
@@ -656,20 +665,19 @@ Contains
           end if
 
           if (nxy12_r > 0) then
-             call allocate_gamdel(del_r, nxy12_r)
-             call zero_gamdel(del_r)
-             Read(lwin,Err=101,End=101) del_r%c3d
-             Read(lwin,Err=101,End=101) del_r%c3e
-             Read(lwin,Err=101,End=101) del_r%c4d
-             Read(lwin,Err=101,End=101) del_r%c4e
-             if (tbc_usep_r/=0) then
-                Read(lwin,Err=101,End=101) del_r%cpd
-                Read(lwin,Err=101,End=101) del_r%cpe
-             end if
-             if (fnxy12 > 0 .and. nxy12_r == fnxy12) then
-                call mult_gamdel_lecs(del_r, c3new, c4new)
-                call calc_totgamdel(del_r, f%mat12%elem)
-             end if
+             do i=1,2 ! Delta(+), Delta(-)
+                call allocate_gamdel(del_r, nxy12_r)
+                call zero_gamdel(del_r)
+                Read(lwin,Err=101,End=101) del_r%c3d
+                Read(lwin,Err=101,End=101) del_r%c4d
+                if (tbc_usep_r/=0) Read(lwin,Err=101,End=101) del_r%cpd
+                if (.not. two_body_current_usep) del_r%cpd = 0
+                if (nxy12_r == fnxy12) then
+                   call mult_gamdel_lecs(del_r, c3new, c4new)
+                   if (i==1) call calc_totgamdel(del_r, f%mat12%elem)
+                   if (i==2) call calc_totgamdel(del_r, f%mat21%elem)
+                end if
+             end do
           end if
           call deallocate_gamdel(gam_r)
           call deallocate_gamdel(del_r)
