@@ -10,6 +10,9 @@ module type_gamdel_2bc
 
    type gamdel_2bc
       real(dp), dimension(:), allocatable :: c3d, c3e, c4d, c4e, cpd, cpe
+      ! Contact term with a regulator, always without the factor cd (zero without a regulator: then the
+      ! contact term is not calculated together with the others)
+      real(dp), dimension(:), allocatable :: ctd, cte
    end type gamdel_2bc
 
 contains
@@ -26,6 +29,7 @@ contains
       allocate(field%c3d(n)) ; allocate(field%c3e(n))
       allocate(field%c4d(n)) ; allocate(field%c4e(n))
       allocate(field%cpd(n)) ; allocate(field%cpe(n))
+      allocate(field%ctd(n), field%cte(n), source=0.0_dp)
 
    end subroutine
 
@@ -42,6 +46,8 @@ contains
       if (allocated(field%c3e)) deallocate(field%c3e)
       if (allocated(field%c4e)) deallocate(field%c4e)
       if (allocated(field%cpe)) deallocate(field%cpe)
+      if (allocated(field%ctd)) deallocate(field%ctd)
+      if (allocated(field%cte)) deallocate(field%cte)
 
    end subroutine
 
@@ -58,6 +64,8 @@ contains
       field%c4e = 0 
       field%cpd = 0 
       field%cpe = 0 
+      field%ctd = 0
+      field%cte = 0
 
    end subroutine
 
@@ -80,15 +88,22 @@ contains
    end subroutine
 
    !----------------------------------------------------------------------------
-   ! Combine into full mean field
+   ! Combine into full mean field. The factors c3 and c4 are needed if the field is stored
+   ! without the LECs. The regulated contact term is only included with the factor cd.
    !----------------------------------------------------------------------------
-   subroutine calc_totgamdel(field, tot, tde)
+   subroutine calc_totgamdel(field, tot, tde, c3, c4, cd)
       implicit none
       type(gamdel_2bc), intent(in) :: field
       real(dp), dimension(:), intent(inout) :: tot
       character(1), intent(in), optional :: tde
+      real(dp), intent(in), optional :: c3, c4, cd
 
       integer :: itde
+      real(dp) :: f3, f4
+
+      f3 = 1; f4 = 1
+      if (present(c3)) f3 = c3
+      if (present(c4)) f4 = c4
 
       ! Handle optional input for (total, dir, exc)
       itde = 0
@@ -107,10 +122,12 @@ contains
       ! Combine direct, exchange, or both
       tot = 0
       if (itde >= 0) then
-         tot = tot + field%c3d + field%c4d + field%cpd 
+         tot = tot + f3*field%c3d + f4*field%c4d + field%cpd
+         if (present(cd)) tot = tot + cd*field%ctd
       end if
       if (itde <= 0) then
-         tot = tot + field%c3e + field%c4e + field%cpe
+         tot = tot + f3*field%c3e + f4*field%c4e + field%cpe
+         if (present(cd)) tot = tot + cd*field%cte
       end if
 
    end subroutine

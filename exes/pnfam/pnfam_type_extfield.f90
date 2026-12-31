@@ -22,6 +22,7 @@ module type_extfield
       type(blockmatrix) :: mat12, mat21 ! 2BC pairing fields Delta(+), Delta(-) (allocated only if used)
       type(gamdel_2bc) :: gam
       type(gamdel_2bc) :: del12, del21
+      logical :: unit_lecs = .false. ! gam, del12 and del21 don't include the factors c3 and c4+1/4
    end type external_field
 
 end module type_extfield

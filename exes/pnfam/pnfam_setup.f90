@@ -91,6 +91,9 @@ module pnfam_setup
    integer           :: two_body_current_mode
    logical           :: two_body_current_usep
    real(dp)          :: two_body_current_lecs(3)
+   integer           :: two_body_current_regulator  = 0  ! 0=none, 1=exp(-q^2/cutoff^2), q = momentum transfer
+   integer           :: two_body_current_reg_fields = 3  ! regulated fields: 1=Gamma, 2=Delta, 3=both
+   real(dp)          :: two_body_current_cutoff     = 500.0_dp ! MeV
    ! solver
    integer  :: max_iter
    real(dp) :: convergence_epsilon
@@ -103,7 +106,8 @@ module pnfam_setup
    namelist /general/ fam_output_filename, print_stdout, use_fam_storage,&
             real_eqrpa, imag_eqrpa, write_amplitudes, amplitude_cutoff
    namelist /ext_field/ beta_type, operator_name, operator_k, compute_crossterms,&
-            two_body_current_mode, two_body_current_usep, two_body_current_lecs
+            two_body_current_mode, two_body_current_usep, two_body_current_lecs, &
+            two_body_current_regulator, two_body_current_reg_fields, two_body_current_cutoff
    namelist /solver/ max_iter, broyden_history_size, convergence_epsilon,&
             energy_shift_prot, energy_shift_neut, quench_residual_int, kpm_omega_b
    namelist /interaction/ interaction_name, require_self_consistency,   &
@@ -197,6 +201,9 @@ contains
       two_body_current_lecs(1) = -3.4
       two_body_current_lecs(2) = 5.4
       two_body_current_lecs(3) = 0
+      two_body_current_regulator = 0
+      two_body_current_reg_fields = 3
+      two_body_current_cutoff = 500.0_dp
       ! SOLVER
       broyden_history_size = 50; convergence_epsilon = 1.0d-7; max_iter = 200
       energy_shift_prot = 0.0_dp; energy_shift_neut = 0.0_dp

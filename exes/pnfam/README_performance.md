@@ -20,6 +20,8 @@ Summary
 | 6 | Basis transformations skip zero columns | `pnfam_type_blockmatrix.f90`, `pnfam_type_bbm.f90` | About 9% less time per iteration at 28 x 4 |
 | 7 | Smaller GMRES basis | `pnfam_solver.f90`, `pnfam_broyden.f90` | 1295 -> 344 MB (28S) |
 
+| 8 | Two-body current in momentum space (replaces the method of change 4) | `pnfam_extfield_2bc_fast.f90` | 0.93 min with 20 threads -> 2.6 s with 1 thread (16 shells) |
+
 Changes 1 and 2 are based on the `fitting` branch of the pnFAM version from Evan Ney
 and Tong Li, with some fixes. The others are new.
 
@@ -87,6 +89,10 @@ The file format for stored amplitudes (`use_fam_storage`) is unchanged.
 
 4. Two-body current
 -------------------
+
+(Since December 29, 2026, pnFAM uses the faster method of change 8, which is described in README_2bc.md under
+"Momentum space method". It does not need this table. The method below is still available with `debug` = 1
+in `pnfam_extfield_2bc.f90`.)
 
 Almost all the time was spent in `MatrixElement_radx`, which computes the radial
 matrix elements of the Gaussians. These depend only on the radial quantum numbers,
@@ -220,6 +226,8 @@ Each case compares the new code with the code before the change.
 | Restart from stored amplitudes (changes 1 and 3) | Old files work with the new code and the reverse |
 | .tbc files, 150Sn, 10 and 16 shells, K = 0 and 1 | Agree with the files computed earlier to 2e-16 and 2e-14 (largest values about 0.1) |
 | .tbc files, small cases: K = 0, 1, -1, with and without P terms, 1 and 4 threads, with and without the table | Agree to about 1e-16 |
+| Change 8: .tbc files, 150Sn (K = 0, 1) and 268Cf (with pairing and P terms), 16 shells | Agree with the files from the older method to 2e-15 (largest values about 0.1) |
+| Change 8: 21 small cases, bounds checks, 1 and 4 threads, GMRES | Fields agree to 2e-15, no errors, identical files, strengths agree to 1e-7 (convergence limit) |
 | Coulomb table, all four combinations of mesh and parity | Agrees to 3e-15 (relative) |
 | HFB energies, HO and THO basis | Agree to all printed digits |
 | HFB energy without reflection symmetry | Differs by 1e-6 MeV, converged in 63 instead of 64 iterations |
@@ -266,7 +274,7 @@ A dane node has 112 cores. The best layouts measured were:
 
 | Calculation | Ranks per node | Threads |
 |-------------|----------------|---------|
-| .tbc files only (`rerun_mode` 2) | 4 | 28 |
+| .tbc files only (`rerun_mode` 2), older method | 4 | 28 |
 | FAM energy points | 28 | 4 |
 
 pynfam uses two of the ranks for coordination when running one nucleus, so 4 ranks

@@ -113,7 +113,12 @@ DEFAULTS = {
             (u'compute_crossterms'  , True),
             (u'two_body_current_mode', 0),
             (u'two_body_current_usep', False),
-            (u'two_body_current_lecs', [-3.1962, 3.1962, 0])
+            (u'two_body_current_lecs', [-3.1962, 3.1962, 0]),
+            # Regulator exp(-q^2/cutoff^2) of the full two-body currents (0 = none, 1 = on), for the fields
+            # 1 = Gamma (mean field), 2 = Delta (pairing), 3 = both. The cutoff is in MeV.
+            (u'two_body_current_regulator', 0),
+            (u'two_body_current_reg_fields', 3),
+            (u'two_body_current_cutoff', 500.0)
             ])),
         (u'INTERACTION', OD([
             (u'interaction_name'    , u'SKOP'),

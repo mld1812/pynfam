@@ -986,39 +986,62 @@ contains
   !>    Delta(-)_ac = 4*caux*cd * int phi_a   phi_c   (i sigma_y sigma_K)_{sa,sc} kappa(r)
   !>
   !> with kappa(r) of the species destroyed for Delta(+), and of the species created for Delta(-).
+  !>
+  !> For the spin-dipole operators [r sigma]_JK, sigma_K is replaced by -sqrt(3)*sum_m <1m 1K-m|JK> r_m sigma_{K-m}
+  !> (the minus sign is that between GT and the 1-body operator -sigma), for RS0I and RS1I multiplied by I(r).
   !------------------------------------------------------------------------------
-  subroutine contact_2bc_pairing(op)
+  subroutine contact_2bc_pairing(op, ifunc)
     use type_extfield
     use type_extfield_2bc, only : caux, cd, init_extfield_2bc_type
-    use hfb_solution, only : wf, wdcori, nl, ns, nghl, kmat, nbx, new_order
+    use hfb_solution, only : wf, wdcori, nl, ns, nghl, kmat, nbx, new_order, y, z
+    use pnfam_extfield_2bc_fast, only : clebsch11
     use type_blockmatrix, only : blockmatrix, nb, db, isstart
 
     implicit none
     type(external_field), intent(inout) :: op
+    real(dp), intent(in), optional :: ifunc(nghl) !< I(r) on the grid, only for RS0I and RS1I
 
     real(dp), parameter :: isy(2,2) = reshape((/0.0_dp,-1.0_dp, 1.0_dp,0.0_dp/), (/2,2/)) ! spin 1=up, 2=down
     real(dp), parameter :: cr2 = sqrt(2.0_dp)
-    real(dp) :: sigk(2,2), kap_r(nghl)
-    integer  :: ibq
+    real(dp) :: kap_p(nghl), kap_m(nghl), g(nghl), c
+    integer  :: ibq, m, jj
 
     call init_extfield_2bc_type(.false.)
     if (abs(cd) < 1e-10_dp) return
 
-    ! Spherical component K of sigma
-    sigk = 0
-    select case (op%k)
-       case ( 0); sigk(1,1) =  1.0_dp; sigk(2,2) = -1.0_dp
-       case ( 1); sigk(1,2) = -cr2
-       case (-1); sigk(2,1) =  cr2
-    end select
-
     ibq = merge(0, nbx, op%beta_minus)   ! Offset in kmat of the species destroyed
-    kap_r = local_kappa(ibq)
-    call add_matrix_elements(op%mat12, matmul(sigk, isy))
-    kap_r = local_kappa(nbx-ibq)         ! Species created
-    call add_matrix_elements(op%mat21, matmul(isy, sigk))
+    kap_p = local_kappa(ibq)
+    kap_m = local_kappa(nbx-ibq)         ! Species created
+
+    if (op%label == 'GT') then
+       call add_matrix_elements(op%mat12, matmul(pauli(op%k), isy), kap_p, 0)
+       call add_matrix_elements(op%mat21, matmul(isy, pauli(op%k)), kap_m, 0)
+    else
+       read(op%label(3:3),*) jj
+       do m=-1,1
+          c = -clebsch11(jj, m, op%k-m)
+          if (c == 0.0_dp) cycle
+          if (m == 0) g = c*z
+          if (m /= 0) g = -m*c/(cr2*y) ! y = 1/(distance from the z axis)
+          if (op%label(4:4) == 'I') g = g*ifunc
+          call add_matrix_elements(op%mat12, matmul(pauli(op%k-m), isy), g*kap_p,  m)
+          call add_matrix_elements(op%mat21, matmul(isy, pauli(op%k-m)), g*kap_m, -m)
+       end do
+    end if
 
   contains
+
+    ! Spherical component k of sigma
+    function pauli(k) result(sigk)
+      integer, intent(in) :: k
+      real(dp) :: sigk(2,2)
+      sigk = 0
+      select case (k)
+         case ( 0); sigk(1,1) =  1.0_dp; sigk(2,2) = -1.0_dp
+         case ( 1); sigk(1,2) = -cr2
+         case (-1); sigk(2,1) =  cr2
+      end select
+    end function pauli
 
     ! kappa(r up, r down). The +Omega and -Omega states give the same contribution for spin up and down.
     function local_kappa(ib0) result(k)
@@ -1044,9 +1067,10 @@ contains
       k = k*wdcori ! strip the integration weights
     end function local_kappa
 
-    subroutine add_matrix_elements(mat, spin)
+    subroutine add_matrix_elements(mat, spin, kap_r, dl)
       type(blockmatrix), intent(inout) :: mat
-      real(dp), intent(in) :: spin(2,2)
+      real(dp), intent(in) :: spin(2,2), kap_r(nghl)
+      integer, intent(in) :: dl !< l_a + l_c
       integer :: ib, ic, i, j, ia1, ic1
       real(dp) :: s
       do ib=1, nb
@@ -1056,7 +1080,7 @@ contains
             ic1 = isstart(ic) - 1 + j
             do i=1, db(ib)
                ia1 = isstart(ib) - 1 + i
-               if (nl(ia1)+nl(ic1) /= 0) cycle
+               if (nl(ia1)+nl(ic1) /= dl) cycle
                s = spin(merge(1,2,ns(ia1)>0), merge(1,2,ns(ic1)>0))
                if (s == 0.0_dp) cycle
                mat%elem(mat%ir2m(ib)-1 + i+(j-1)*db(ib)) = mat%elem(mat%ir2m(ib)-1 + i+(j-1)*db(ib)) &

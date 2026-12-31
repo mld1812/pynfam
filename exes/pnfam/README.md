@@ -100,19 +100,27 @@ A single command line argument is accepted for files named differently.
   strength, the cross-terms of the selected operator needed to evaluate non-unique
   forbidden decays. These are obtained by tracing the FAM result for operator O1 with
   matrix elements of operator O2, giving result proportional to <O1><O2>.
-- *two_body_current_mode*: Integer, 3 digits indicating treatment of two body weak currents.
-  Nuclear matter LDA approximations do not include pairing, so the only non-valid combination
-  of the digits below is if 2nd digit is not 1, the 3rd digit cannot be 2 or 3.
+- *two_body_current_mode*: Integer, 6 digits indicating treatment of two body weak currents.
+  The pairing field (3rd digit 2 or 3) needs the full current for at least one operator (2nd digit 1,
+  4th or 5th digit 3, or 6th digit 4 or 5). The approximations have only the mean field, also if the 3rd digit is 3.
     + To not use two body currents at all, supply a value of 0, otherwise supply a 6 digit integer.
     + 1st digit: 1=1BC+2BC, 2=2BC only
     + 2nd digit: 1=Full pnFAM 2BC, 2=SNM+LDA 2BC, 3=ASNM+LDA 2BC, 4=DME(exc), 5=DME(exc)+FAM(dir)
     + 3rd digit: 1=No pairing (Gamma only), 2=Pairing only (Delta only), 3=Gamma and Delta
     + 4th, 5th, 6th digits: Determines which terms to use (4th: P (vector), 5th: PS0 (axial charge), 6th: RS0, RS1, RS2 (spin-dipole))
-    + For the 4th digit and 5th digits: 1 for 2-body fermi gas, 2 for DME.
-    + For the 6th digit: 1 for SNM, 2 for ASNM, 3 for DME(exc)
+    + For the 4th digit and 5th digits: 1 for 2-body fermi gas, 2 for DME, 3 for the full pnFAM 2BC
+      (with the fields chosen by the 3rd digit). For example 103330: full P and PS0 with pairing, and
+      one-body GT and spin-dipole operators. 113334: everything full. Only GT uses .tbc files.
+    + For the 6th digit: 1 for SNM, 2 for ASNM, 3 for DME(exc), 4 for the full pnFAM 2BC (with the fields chosen by
+      the 3rd digit), 5 for the same with the extra term of the current that is proportional to q (c6, only in RS1).
+      1 to 3 always include the one-body operator, also if the 1st digit is 2.
 - *two_body_current_usep*: Boolean, if true uses P-terms in 2BC (sign corrected in December 2026, see README_2bc.md)
 - *two_body_current_lecs*: Real, three values defining the low energy couplings c3, c4, cd.
   The LECs supplied should be dimensionless as in PRC 67 055206 (2003) Eq.12. cd = d1 + 2\*d2.
+- *two_body_current_regulator*: Integer, regulator of the full two-body currents: 0=none (default), 1=exp(-q^2/cutoff^2) with
+  the momentum transfer q. See "Regulator" in README_2bc.md.
+- *two_body_current_reg_fields*: Integer, the fields that are regulated: 1=Gamma only, 2=Delta only, 3=both (default).
+- *two_body_current_cutoff*: Real, the cutoff in MeV (default 500). Only used with a regulator.
 
 ### Namelist *INTERACTION*
 

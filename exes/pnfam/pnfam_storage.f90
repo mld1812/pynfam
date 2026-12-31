@@ -506,7 +506,13 @@ Contains
 #endif
 #endif
 
-    write(lwou) 'extf_2bc'
+    ! Files with a regulator have another key, so that programs without this option can't use them by mistake
+    if (two_body_current_regulator == 0) then
+       write(lwou) 'extf_2bc'
+    else
+       write(lwou) 'extf_2br'
+       write(lwou) two_body_current_regulator, two_body_current_reg_fields, two_body_current_cutoff
+    end if
     write(lwou) use_hblas
     write(lwou) two_body_current_mode
     write(lwou) merge(2,0,two_body_current_usep) ! 0 = no P terms, 2 = with P terms (1 = P terms with the old, wrong sign)
@@ -520,7 +526,7 @@ Contains
     write(lwou) f%use_2bc
 
     ! Matrix elements (without LECs)
-    call strip_gamdel_lecs(f%gam, c3used, c4used)
+    if (.not. f%unit_lecs) call strip_gamdel_lecs(f%gam, c3used, c4used)
     write(lwou) f%gam%c3d
     write(lwou) f%gam%c3e
     write(lwou) f%gam%c4d
@@ -529,6 +535,7 @@ Contains
        write(lwou) f%gam%cpd
        write(lwou) f%gam%cpe
     end if
+    if (two_body_current_regulator /= 0) write(lwou) f%gam%ctd, f%gam%cte
     if (fnxy12 > 0) then
        call write_del(f%del12)
        call write_del(f%del21)
@@ -558,10 +565,11 @@ Contains
     ! Pairing fields have no separate exchange part
     subroutine write_del(del)
        type(gamdel_2bc), intent(inout) :: del
-       call strip_gamdel_lecs(del, c3used, c4used)
+       if (.not. f%unit_lecs) call strip_gamdel_lecs(del, c3used, c4used)
        write(lwou) del%c3d
        write(lwou) del%c4d
        if (two_body_current_usep) write(lwou) del%cpd
+       if (two_body_current_regulator /= 0) write(lwou) del%ctd
     end subroutine write_del
 
   End Subroutine write_tbc
@@ -582,7 +590,8 @@ Contains
     Integer :: tbc_mode_r, tbc_usep_r, use_hblas_r
     Real(dp) :: tbc_lecs_r(3)
     type(gamdel_2bc) :: gam_r, del_r
-    Real(dp) :: c3new, c4new
+    Real(dp) :: c3new, c4new, cdnew, cutoff_r
+    Integer :: reg_r, reg_fields_r
 
     write(st,'(1x,2a)') " * Reading from extfield file: ",trim(tbcfile)
     call writelog(st)
@@ -594,6 +603,7 @@ Contains
     if (allocated(f%mat12%elem)) fnxy12 = size(f%mat12%elem)
     c3new = two_body_current_lecs(1)
     c4new = two_body_current_lecs(2) + 0.25_dp
+    cdnew = two_body_current_lecs(3)*(-0.25_dp)
 
     use_hblas = 0
 #ifdef USE_HBLAS
@@ -604,7 +614,13 @@ Contains
 
     Do
        Read(lwin,Err=101,End=98) key
-       If(Trim(key)=='extf_2bc') Then
+       If(key=='extf_2bc' .or. key=='extf_2br') Then
+          ! Regulator. NEED RERUN if it is not the same
+          reg_r = 0; reg_fields_r = 0; cutoff_r = 0
+          if (key=='extf_2br') Read(lwin,Err=101,End=101) reg_r, reg_fields_r, cutoff_r
+          if (reg_r /= two_body_current_regulator) iexit = 1
+          if (reg_r /= 0 .and. (reg_fields_r /= two_body_current_reg_fields .or. &
+              abs(cutoff_r-two_body_current_cutoff) > 1e-9_dp*two_body_current_cutoff)) iexit = 1
           ! 2 body current mode
           !   - tbc_mode, 1st digit doesn't matter b/c 1BC and 2BC are separate
           !   - tbc_mode, 2nd digit doesn't matter b/c 1=file, else=1BC code
@@ -651,6 +667,7 @@ Contains
              Read(lwin,Err=101,End=101) gam_r%cpd
              Read(lwin,Err=101,End=101) gam_r%cpe
           end if
+          if (reg_r /= 0) Read(lwin,Err=101,End=101) gam_r%ctd, gam_r%cte
           if (.not. two_body_current_usep) then
              gam_r%cpd = 0
              gam_r%cpe = 0
@@ -660,7 +677,7 @@ Contains
              if (f%use_2bc(2)==5) then
                 call calc_totgamdel(gam_r, f%mat%elem, 'd') ! direct part only
              else
-                call calc_totgamdel(gam_r, f%mat%elem)
+                call calc_totgamdel(gam_r, f%mat%elem, cd=cdnew)
              end if
           end if
 
@@ -672,10 +689,11 @@ Contains
                 Read(lwin,Err=101,End=101) del_r%c4d
                 if (tbc_usep_r/=0) Read(lwin,Err=101,End=101) del_r%cpd
                 if (.not. two_body_current_usep) del_r%cpd = 0
+                if (reg_r /= 0) Read(lwin,Err=101,End=101) del_r%ctd
                 if (nxy12_r == fnxy12) then
                    call mult_gamdel_lecs(del_r, c3new, c4new)
-                   if (i==1) call calc_totgamdel(del_r, f%mat12%elem)
-                   if (i==2) call calc_totgamdel(del_r, f%mat21%elem)
+                   if (i==1) call calc_totgamdel(del_r, f%mat12%elem, cd=cdnew)
+                   if (i==2) call calc_totgamdel(del_r, f%mat21%elem, cd=cdnew)
                 end if
              end do
           end if

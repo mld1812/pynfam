@@ -8,6 +8,7 @@
 !------------------------------------------------------------------------------
 module type_extfield_2bc
    use pnfam_setup, only : two_body_current_lecs, two_body_current_usep, st
+   use pnfam_setup, only : two_body_current_regulator, two_body_current_reg_fields
    use pnfam_spatial_mtxels
    use pnfam_constants, only : Fpi, gA, Mpi, Mn, hbarc
    use pnfam_logger
@@ -43,6 +44,14 @@ module type_extfield_2bc
    real(dp) :: NumVz, NumVr
 
 contains
+
+   !> Is this field of the two-body current regulated? field: 1=Gamma, 2=Delta
+   logical function regulated(field)
+      implicit none
+      integer, intent(in) :: field
+      regulated = two_body_current_regulator /= 0 .and. &
+         (two_body_current_reg_fields == 3 .or. two_body_current_reg_fields == field)
+   end function regulated
 
    subroutine init_extfield_2bc_type(mtxels)
       implicit none

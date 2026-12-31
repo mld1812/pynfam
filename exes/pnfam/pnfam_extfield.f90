@@ -47,8 +47,11 @@ module pnfam_extfield
     ! accessible via op%mat%elem (cf. f%elem previously).
     !----------------------------------------------------------------------------
     subroutine init_external_field(beta_type, label, k, op, use_2bc)
-       use pnfam_constants, only : translate_uppercase
+       use pnfam_constants, only : translate_uppercase, get_timer
        use type_extfield
+       use pnfam_extfield_2bc_fast, only : fast_2bc_extfield
+       use pnfam_extfield_2bc, only : contact_2bc_pairing
+       use type_extfield_2bc, only : init_extfield_2bc_type, use_p, c3, c4p14, cd, regulated
        implicit none
  
        character(len=1),     intent(in)    :: beta_type
@@ -56,6 +59,8 @@ module pnfam_extfield
        integer,              intent(in)    :: k
        type(external_field), intent(inout) :: op
        integer, optional, intent(in) :: use_2bc
+       real(dp) :: time1
+       character(len=200) :: st
  
        ! Operator label
        op%label = trim(label)
@@ -109,13 +114,46 @@ module pnfam_extfield
        !   - 1 body GT is (f_pn, 0; 0, 0)
        !   - 2 body currents: Add blockmatrices for the pairing fields, (f_pn, Delta(+)_pn; -Delta(-)_pn, 0)
        call init_fam_mapping(op)
-       if (op%use_2bc(3) > 1 .and. op%label == 'GT') then ! Delta needed if 2 or 3
+       if (op%use_2bc(3) > 1 .and. has_full_2bc(op)) then ! Delta needed if 2 or 3
           call init_pairing_mapping(op)
        end if
  
        call ext_field_operator(op)
+
+       ! Full two-body current for P, PS0 and the spin-dipole operators. It is calculated here every time,
+       ! also for the cross terms. (For GT, the calculation is started in setup_extfield)
+       if (has_full_2bc(op) .and. op%label /= 'GT') then
+          time1 = get_timer()
+          if (op%label(1:2) == 'RS') then
+             call init_extfield_2bc_type(.false.)
+             call fast_2bc_extfield(op, use_p, c3, c4p14, op%use_2bc(6)==5, calculate_I1111_r(), cd)
+             if (op%use_2bc(3) > 1 .and. .not. regulated(2)) call contact_2bc_pairing(op, calculate_I1111_r())
+          else
+             call fast_2bc_extfield(op, .false.)
+          end if
+          write(st,'(3A,F9.3)') "  * Full two-body current for the operator ", trim(op%label), &
+             ", wall time (s): ", get_timer()-time1
+          call writelog(st)
+       end if
  
     end subroutine init_external_field
+
+    !----------------------------------------------------------------------------
+    ! Is the two-body part of this operator the full one, contracted with the density
+    ! matrices (true), or is it an approximation or not included (false)?
+    !----------------------------------------------------------------------------
+    pure logical function has_full_2bc(op)
+       use type_extfield
+       implicit none
+       type(external_field), intent(in) :: op
+       select case (op%label)
+          case ('GT');  has_full_2bc = (op%use_2bc(2) == 1)
+          case ('P');   has_full_2bc = (op%use_2bc(4) == 3)
+          case ('PS0'); has_full_2bc = (op%use_2bc(5) == 3)
+          case ('RS0','RS1','RS2','RS0I','RS1I'); has_full_2bc = (op%use_2bc(6) >= 4)
+          case default; has_full_2bc = .false.
+       end select
+    end function has_full_2bc
  
     subroutine ext_field_operator(op)
        use iso_fortran_env, only : error_unit
@@ -203,7 +241,17 @@ module pnfam_extfield
           call init_extfield_2bc_type(.false.)
           !12/5/24 Call forbidden_2bc_rsL here
           correction_2bc_rsL = forbidden_2bc_rsL(op%use_2bc(6))
+          ! Full two-body current: here the correction is only the contact term of the mean field. The rest is
+          ! added in init_external_field.
+          if (has_full_2bc(op)) then
+             if (op%use_2bc(3) == 2) correction_2bc_rsL = 0                         ! No mean field
+             if (op%use_2bc(1) == 2) correction_2bc_rsL = 1 + correction_2bc_rsL    ! No 1-body part
+          end if
        end if
+       ! If the digit for P or PS0 is 3 (full two-body current), there is no density-dependent factor.
+       ! The two-body part is added in init_external_field.
+       correction_2bc_vector = 0
+       correction_2bc_axial_charge = 0
        !12/4/24 Calling forbidden 2bc functions just once instead of multiple times.
        if (label == 'P') then
         if (op%use_2bc(4) == 1) then
@@ -676,10 +724,12 @@ module pnfam_extfield
        i2 = get_digit(use_2bc, 4) ! 1=Full Fam, 2=SNM+LDA, 3=ASNM+LDA,
                                   ! 4=DME(exc), 5=DME(exc)+FAM(direct),
                                   ! 6=spin-current sigma(div J)
-       i3 = get_digit(use_2bc, 3) ! 1=Gamma, 2=Delta, 3=Gamma+Delta (Delta only with i2=1)
-       i4 = get_digit(use_2bc, 2) ! if >0, then 2bc P current is active
-       i5 = get_digit(use_2bc, 1) ! if >0, then 2bc PS0 current is active
-       i6 = get_digit(use_2bc, 0) ! if >0, then 2bc RS0, RS1, RS2 (Spin-Dipole) currents are active
+       i3 = get_digit(use_2bc, 3) ! 1=Gamma, 2=Delta, 3=Gamma+Delta (for all operators with the full
+                                  ! current, i2=1, i4=3, i5=3, i6=4,5. The approximations have only Gamma)
+       i4 = get_digit(use_2bc, 2) ! if >0, then 2bc P current is active:   1=Fermi gas, 2=DME, 3=Full
+       i5 = get_digit(use_2bc, 1) ! if >0, then 2bc PS0 current is active: 1=Fermi gas, 2=DME, 3=Full
+       i6 = get_digit(use_2bc, 0) ! if >0, then 2bc RS0, RS1, RS2 (Spin-Dipole) currents are active:
+                                  ! 1=SNM, 2=ASNM, 3=DME, 4=Full, 5=Full with the c6 term (only in RS1)
  
        op%use_2bc(1) = i1
        op%use_2bc(2) = i2
@@ -688,17 +738,50 @@ module pnfam_extfield
        op%use_2bc(5) = i5
        op%use_2bc(6) = i6
        ! Check valid digits. i2 can be equal to 0 (no GT 2bc)
-       if ((i1 < 1 .or. i1 > 2) .or. (i2 < 0 .or. i2 > 6) .or. (i3 < 1 .or. i3 > 3)) then
+       if ((i1 < 1 .or. i1 > 2) .or. (i2 < 0 .or. i2 > 6) .or. (i3 < 1 .or. i3 > 3) .or. i4 > 3 .or. i5 > 3 .or. i6 > 5) then
           ierr = 1
-       ! The pairing field is only implemented for the full FAM. The approximations have only Gamma
-       else if (i2 /= 1 .and. i3 /= 1) then
+       ! The pairing field needs the full current for at least one operator. The approximations have only
+       ! Gamma, so they can't be used for GT if only Delta is requested.
+       else if (i3 /= 1 .and. i2 /= 1 .and. i4 /= 3 .and. i5 /= 3 .and. i6 < 4) then
+          ierr = 2
+       else if (i3 == 2 .and. i2 > 1) then
           ierr = 2
        end if
        if (ierr==1) call abort(" Error: Invalid value supplied for two_body_current_mode.")
-       if (ierr==2) call abort(" Error: The pairing field of the two-body current (3rd digit = 2 or 3) needs the full FAM (2nd digit = 1).")
+       if (ierr==2) call abort(" Error: The pairing field of the two-body current (3rd digit = 2 or 3) needs the full current" &
+          //" (2nd digit = 1, 4th or 5th digit = 3, or 6th digit = 4 or 5).")
+       call check_regulator(op)
    
     end subroutine set_use_2bc
  
+    !----------------------------------------------------------------------------
+    ! The regulator is only implemented for the full two-body current. The approximations have only Gamma,
+    ! so they can be used if only Delta is regulated.
+    !----------------------------------------------------------------------------
+    subroutine check_regulator(op)
+       use type_extfield
+       use type_extfield_2bc, only : regulated
+       use pnfam_setup, only : two_body_current_regulator, two_body_current_reg_fields, two_body_current_cutoff
+       implicit none
+       type(external_field), intent(in) :: op
+       integer :: digit
+       if (two_body_current_regulator == 0) return
+       if (two_body_current_regulator /= 1) call abort(" Error: Invalid value supplied for two_body_current_regulator" &
+          //" (0 = none, 1 = gaussian of the momentum transfer).")
+       if (two_body_current_reg_fields < 1 .or. two_body_current_reg_fields > 3) call abort( &
+          " Error: Invalid value supplied for two_body_current_reg_fields (1 = Gamma, 2 = Delta, 3 = both).")
+       if (.not. two_body_current_cutoff > 0) call abort(" Error: two_body_current_cutoff must be positive (MeV).")
+       select case (op%label)
+          case ('GT');  digit = op%use_2bc(2)
+          case ('P');   digit = op%use_2bc(4)
+          case ('PS0'); digit = op%use_2bc(5)
+          case ('RS0','RS1','RS2','RS0I','RS1I'); digit = op%use_2bc(6)
+          case default; digit = 0
+       end select
+       if (digit /= 0 .and. .not. has_full_2bc(op) .and. regulated(1)) call abort( &
+          " Error: The regulator of the two-body mean field needs the full current for the operator "//trim(op%label)//".")
+    end subroutine check_regulator
+
     !----------------------------------------------------------------------------
     ! Error messages for various cases
     !----------------------------------------------------------------------------
@@ -1188,7 +1271,7 @@ module pnfam_extfield
     function forbidden_2bc_rsL(use_2bc_6) result (iout)
        use hfb_solution, only : nghl
        use hfb_solution, only : hfb_density_coord
-       use type_extfield_2bc, only : caux,c3,c4, cd
+       use type_extfield_2bc, only : caux,c3,c4, cd, regulated
        use pnfam_constants, only : Mpi, hbarc, IT_ISOSCALAR, IT_PROTON, IT_NEUTRON
        implicit none
        integer, intent(in) :: use_2bc_6 
@@ -1208,7 +1291,13 @@ module pnfam_extfield
        ch = 1._dp/3._dp*(2*c4 - c3 + 0.5_dp)
  
        !Use the dme_exc if use_2bc(6) = 3, and add the contact term: rho_fac = (caux*2.0_dp*cd)*(rhon + rhop), since dme_exc does not include it.
-       if (use_2bc_6 == 3) then
+       if (use_2bc_6 >= 4) then
+         ! Full two-body current: only the contact term (with a regulator, it is calculated with the rest)
+         call hfb_density_coord(IT_ISOSCALAR, rho)
+         iout = ca*rho*cd
+         if (regulated(1)) iout = 0
+       else if (use_2bc_6 == 3) then
+         call hfb_density_coord(IT_ISOSCALAR, rho)
          i0 = dme_exc()
          iout = ca*rho*cd + i0
        else
@@ -1507,7 +1596,10 @@ module pnfam_extfield
        !simplified version - see Backup docs for combining 2I_2 + 1/2 I.
        iout = 1.0_dp / (P**3) * (P*M*M*kf - 0.25_dp*M*M*(M*M+P*P+kf*kf)*log((m*m + (P + kf)**2)/(m*m + (P - kf)**2)))
        !iout = forbidden_2bc_P(kf, P) 
-       rf = gA*gA*hbarc*Mn/ (4*pi*pi*Fpi*Fpi) * iout !Full correction is gA^2 / (4pi^2 Fpi^2).
+       !Full correction is gA^2 / (4pi^2 Fpi^2).
+       !12/29/26: minus sign added. iout < 0 and the vector current enhances the one-body operator, like the DME and the
+       !full two-body current (it is the exact exchange term in symmetric nuclear matter for a nucleon with momentum P).
+       rf = -gA*gA*hbarc*Mn/ (4*pi*pi*Fpi*Fpi) * iout
        !Multiply out 1/correction factor: -Mn / hbarc.Since we would multiply by two factors of hbarc for the Fpi^2 in denominator, 
        !we end up with Mn * hbarc in numerator. don't need to worry about factoring out a gA since the original P operator has no gA.
        !write(st,'(a13,f16.3,a13, f16.3,a21)') 'max of rf  : ', MAXVAL(rf), 'min of rf  : ', MINVAL(rf), 'in forbidden 2bc exc.'

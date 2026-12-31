@@ -33,7 +33,7 @@ module pnfam_spatial_mtxels
    integer, parameter, private :: ipr = kind(1), pr  = kind(1.0d0)
 
    ! Public Functions
-   public :: prep_gaussian, &
+   public :: prep_gaussian, scale_yukawa_fit, &
              MatrixElement_zZR,       MatrixElement_rZR, &
              MatrixElement_z,         MatrixElement_ddGz, &
              MatrixElement_radx,      MatrixElement_ddGr, &
@@ -94,12 +94,35 @@ module pnfam_spatial_mtxels
 contains
 
    !------------------------------------------------------------------------------
+   !> Convert the parameters of the gaussian fit to Y0(r) (does nothing if called again)
+   !------------------------------------------------------------------------------
+   subroutine scale_yukawa_fit
+     use pnfam_constants, only : Mpi, hbarc, pi
+     implicit none
+     logical, save :: scaled = .false.
+     integer(ipr) :: i
+
+     if (scaled) return
+     scaled = .true.
+
+     ! Convert fit f(x)=exp(-x)/x=sum_i[ b_i * exp(-a_i*x^2) ] to Y0(x)=exp(-mpi*x)/(4pi*x)=sum_i[ b_i * exp(-x^2/mu_i^2) ]
+     !   - Include the pion mass, Y0(x,mpi) ~ mpi*f(x*mpi)
+     !   - Pion mass should be in inverse fermis for hbar=c=1: mpi[1/fm] = mpi[MeV]/hbarc[MeV*fm]
+     !   - 1/mu^2 = a*mpi^2, so mu = [1/sqrt(a)]/mpi
+     !   - Include extra factor of 1/4pi for definition of Y0
+     do i=1,nY0
+        Y0_mu(i) = Y0_mu(i)/(Mpi/hbarc)
+        Y0_pf(i) = Y0_pf(i)*(Mpi/hbarc)*0.25_pr/pi
+     end do
+
+   end subroutine scale_yukawa_fit
+
+   !------------------------------------------------------------------------------
    !> Initialize arrays and coefficients for computing gaussian matrix elements
    !------------------------------------------------------------------------------
    subroutine prep_gaussian
      use hfbtho, only : finite_range, coulomb_gaussian
      use hfbtho_solver, only : base
-     use pnfam_constants, only : Mpi, hbarc, pi
 
      implicit none
 
@@ -118,15 +141,7 @@ contains
         call base(.false.)
      end if
 
-     ! Convert fit f(x)=exp(-x)/x=sum_i[ b_i * exp(-a_i*x^2) ] to Y0(x)=exp(-mpi*x)/(4pi*x)=sum_i[ b_i * exp(-x^2/mu_i^2) ]
-     !   - Include the pion mass, Y0(x,mpi) ~ mpi*f(x*mpi)
-     !   - Pion mass should be in inverse fermis for hbar=c=1: mpi[1/fm] = mpi[MeV]/hbarc[MeV*fm]
-     !   - 1/mu^2 = a*mpi^2, so mu = [1/sqrt(a)]/mpi
-     !   - Include extra factor of 1/4pi for definition of Y0
-     do i=1,nY0
-        Y0_mu(i) = Y0_mu(i)/(Mpi/hbarc)
-        Y0_pf(i) = Y0_pf(i)*(Mpi/hbarc)*0.25_pr/pi
-     end do
+     call scale_yukawa_fit
 
      ! Avoid doing some unnecessary operations under the loops (NB: This must be done before call to calculateME1D)
      prefd1z = 1.0_pr/(bz*cr2)

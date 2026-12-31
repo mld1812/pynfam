@@ -2473,6 +2473,11 @@ contains
          allocate(Gsp(size(g)), Gqp(size(g)))
          do ixterm=1, size(g)
             Gsp(ixterm)%m11 = g(ixterm)%mat
+            if (allocated(g(ixterm)%mat12%elem)) then
+               Gsp(ixterm)%m12 = g(ixterm)%mat12
+               Gsp(ixterm)%m21 = g(ixterm)%mat21
+               call set_sign_bbm(Gsp(ixterm), 1d0,1d0,-1d0,-1d0)
+            end if
          end do
       end if
 
@@ -2833,12 +2838,14 @@ contains
       use pnfam_extfield, only : init_external_field, setup_crossterms, set_use_2bc, init_pairing_mapping
       use pnfam_storage, only : fam_io
       use pnfam_extfield_2bc, only : effective_2bc_extfield, contact_2bc_pairing, debug
-      use type_extfield_2bc, only : init_extfield_2bc_type
-      use type_gamdel_2bc, only : calc_totgamdel
+      use pnfam_extfield_2bc_fast, only : fast_2bc_extfield
+      use type_extfield_2bc, only : init_extfield_2bc_type, regulated
+      use type_gamdel_2bc, only : calc_totgamdel, deallocate_gamdel
       implicit none
       integer :: iexit, i
+      logical :: use_tbc
       real(dp), allocatable, dimension(:) :: elem_tmp
-      real(dp) :: time1, time2
+      real(dp) :: time1, time2, c3, c4, cd
 
       iexit=1
 
@@ -2866,7 +2873,9 @@ contains
          ! Set the 2BC part of the external field type
          call set_use_2bc(f, two_body_current_mode)
          if (f%use_2bc(2) == 0) return !not calculating 2bc for the GT operator.
-         if (f%use_2bc(3) > 1) call init_pairing_mapping(f)
+         if (f%use_2bc(3) > 1 .and. f%use_2bc(2) == 1) call init_pairing_mapping(f)
+         if (two_body_current_regulator /= 0 .and. debug /= 0) call abort( &
+            " Error: The regulator of the two-body current is only available with debug = 0.")
          ! Store the 1-body part (if doing 1BC+2BC)
          if (allocated(elem_tmp)) deallocate(elem_tmp)
          allocate(elem_tmp(size(f%mat%elem)))
@@ -2880,7 +2889,7 @@ contains
          if (abs(debug)<=1) then
             call init_external_field(beta_type=beta_type, label=operator_name, k=operator_k, op=f,&
                     use_2bc=two_body_current_mode)
-            if (f%use_2bc(3) /= 2) then
+            if (f%use_2bc(3) /= 2 .and. .not. (f%use_2bc(2) == 1 .and. regulated(1))) then ! With a regulator it is part of the rest
                do i=1,size(f%mat%elem)
                   elem_tmp(i) = elem_tmp(i) + f%mat%elem(i)
                end do
@@ -2893,15 +2902,32 @@ contains
             end if
          end if
 
-         ! Finally, read in the Yukawa part or calculate and store it
+         ! Finally, read in the Yukawa part or calculate and store it. The .tbc file is not used with debug = 2 or 3:
+         ! these include the contact part, and don't split up the fields as needed for the file.
          f%mat%elem = 0
-         call fam_io(-1,iexit)
+         use_tbc = (abs(debug) /= 2 .and. abs(debug) /= 3)
+         iexit = 1
+         if (use_tbc) call fam_io(-1,iexit)
          if (iexit > 0) then 
             write(st,'(A)') "  * Calculating 2BC matrix elements..."
             call writelog(st)
 
             time1 = get_timer()
-            call effective_2bc_extfield(f)
+            f%unit_lecs = (debug == 0)
+            if (debug == 0) then
+               call fast_2bc_extfield(f, two_body_current_usep)
+               c3 = two_body_current_lecs(1)
+               c4 = two_body_current_lecs(2) + 0.25_dp
+               cd = two_body_current_lecs(3)*(-0.25_dp) ! Only used for the contact term with a regulator
+               call calc_totgamdel(f%gam, f%mat%elem, c3=c3, c4=c4, cd=cd)
+               if (f%use_2bc(3) > 1) then
+                  call calc_totgamdel(f%del12, f%mat12%elem, c3=c3, c4=c4, cd=cd)
+                  call calc_totgamdel(f%del21, f%mat21%elem, c3=c3, c4=c4, cd=cd)
+               end if
+            else
+               ! Older algorithms, for comparisons. They give the same result.
+               call effective_2bc_extfield(f)
+            end if
             time2 = get_timer()
 
             write(st,'(A, ES12.3)') "  * Two-body current wall time (min): ", (time2-time1)/60.0_dp
@@ -2910,10 +2936,22 @@ contains
 
             ! Use only the direct part of FAM with DME
             if (f%use_2bc(2) == 5) then
-                call calc_totgamdel(f%gam, f%mat%elem, 'd')
+                if (f%unit_lecs) then
+                   call calc_totgamdel(f%gam, f%mat%elem, 'd', c3, c4)
+                else
+                   call calc_totgamdel(f%gam, f%mat%elem, 'd')
+                end if
             end if
 
-            call fam_io(-2,iexit) ! deallocates f%gam/del
+            if (use_tbc) then
+               call fam_io(-2,iexit) ! deallocates f%gam/del
+            else
+               call writelog("  * Debug option for the two-body current: no .tbc file is read or written.")
+               call writelog("")
+               call deallocate_gamdel(f%gam)
+               call deallocate_gamdel(f%del12)
+               call deallocate_gamdel(f%del21)
+            end if
          end if
 
          ! Pairing only: leave out the 2-body mean field (the 1-body part stays, depending on the 1st digit)
@@ -2925,7 +2963,7 @@ contains
          end do
 
          ! Contact part of the pairing fields (not stored in the .tbc file, like the one of the mean field)
-         if (f%use_2bc(3) > 1 .and. abs(debug)<=1) call contact_2bc_pairing(f)
+         if (f%use_2bc(3) > 1 .and. abs(debug)<=1 .and. .not. regulated(2)) call contact_2bc_pairing(f)
 
       end if
 
@@ -3235,6 +3273,8 @@ contains
       if (f%use_2bc(6) > 0) then
          call init_extfield_2bc_type(.false.)
          correction_2bc_rsL = forbidden_2bc_rsL(f%use_2bc(6))
+         if (f%use_2bc(6) >= 4) call writelog(" WARNING: the full two-body current for RS0 is not a local operator."// &
+            " Only its contact term is in the RS0 transition density, so the integral is not the RS0 amplitude.")
       end if
 
       correction_2bc_axial_charge = 0
@@ -3244,6 +3284,9 @@ contains
             correction_2bc_axial_charge = forbidden_2bc_PS0()
          else if (f%use_2bc(5) == 2) then
             correction_2bc_axial_charge = dme_axial_2()
+         else if (f%use_2bc(5) == 3) then
+            call writelog(" WARNING: the full two-body axial charge is not a local operator. It is missing in the PS0"// &
+               " transition density, so the integral of the density is not the PS0 amplitude.")
          end if
       end if
 

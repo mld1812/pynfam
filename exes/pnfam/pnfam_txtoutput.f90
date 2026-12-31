@@ -116,6 +116,14 @@ contains
       if (two_body_current_mode /= 0) then
          write(st,'(1x,A,sp,3(F8.4,1x))') &
          "  LECs (c3, c4, cd):             ", two_body_current_lecs ; call writelog(st)
+         if (two_body_current_regulator == 0) then
+            write(st,'(1x,2A)') "  Regulator:                     ", "none"
+         else
+            write(st,'(1x,2A,F8.2,2A)') "  Regulator:                     ", "exp(-q^2/L^2), L =", two_body_current_cutoff, &
+               " MeV, for ", trim(merge('Gamma only     ', merge('Delta only     ', 'Gamma and Delta', &
+               two_body_current_reg_fields == 2), two_body_current_reg_fields == 1))
+         end if
+         call writelog(st)
       end if
       write(st,'(1x,2A)') &
          "Compute cross-terms:             ", merge('Yes', 'No ', compute_crossterms) ; call writelog(st)

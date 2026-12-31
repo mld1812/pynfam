@@ -18,7 +18,9 @@ two-body Gamow-Teller operator are implemented for the full pnFAM calculation. T
 of `two_body_current_mode` selects them: 1 = Gamma, 2 = Delta only, 3 = Gamma and Delta
 (for example 113000 instead of 111000). The approximations (nuclear matter, DME) only have Gamma.
 
-Forbidden operators only have approximate two-body currents (4th to 6th digit).
+The operators P (vector current, 4th digit) and PS0 (axial charge, 5th digit) also have the full
+Gamma and Delta (digit = 3, December 2026), see "Vector current and axial charge" below. So do the
+spin-dipole operators (6th digit = 4 or 5, December 2026), see "Spin-dipole operators".
 
 Pairing field
 -------------
@@ -42,11 +44,146 @@ with J the matrix elements of the current that is not antisymmetrized. Some thin
   `init_pairing_mapping`.
 - The contact current also has a pairing field (`contact_2bc_pairing`). A pair of like nucleons
   at the same point is a spin singlet, so it depends only on cD = d1 + 2*d2, like the mean field.
-- With `debug` = 2 or 3 in pnfam_extfield_2bc.f90, Gamma and Delta are calculated with the slower
-  separable and non-separable algorithms (including the contact term), for comparisons.
+- With `debug` = 1, 2 or 3 in pnfam_extfield_2bc.f90, Gamma and Delta are calculated with the older
+  algorithms, for comparisons: 1 = separable with a table of radial matrix elements (the default until
+  December 2026), 2 = separable, 3 = non-separable. 2 and 3 are slow, and include the contact term. They neither
+  read nor write .tbc files, and can't be used with 2nd digit = 5 (they don't split up direct and exchange parts).
 
 Gamma, Delta and the resulting F20 and F02 were compared with an independent brute-force
 calculation in small bases (3 and 4 shells) and agree to about 1e-13.
+
+Regulator
+---------
+
+The two-body currents have terms with zero range (the contact term, and a part of the pion exchange). In the pairing
+field they are singular: without a regulator the result depends on the pairing window and on the size of the basis. By default
+there is none. The options (since December 31, 2026) are
+
+    two_body_current_regulator  = 0: none (default)
+                                  1: exp(-q^2/cutoff^2), with the momentum transfer q between the two nucleons
+                                     (S^2 of Park et al., PRC 67, 055206 (2003), Eq. 22; they use 500 to 800 MeV)
+    two_body_current_reg_fields = 1: only Gamma, 2: only Delta, 3: both (default)
+    two_body_current_cutoff     = cutoff in MeV (default 500)
+
+- It is used for all pion-exchange terms and the contact term, of all operators with the full current (GT, P, PS0, RS0, RS1, RS2).
+  The approximations (nuclear matter, DME) have no regulator: the program stops if one is requested for their Gamma. With
+  reg_fields = 2 they can be used, and nothing changes for them.
+- In Park et al., the regulator belongs to the operator, so it acts on Gamma and Delta (3). With 1 or 2, the two fields come
+  from different operators. This is meant for tests.
+- The low-energy constant cd depends on the regulator and on the cutoff. The constants fitted by Park et al. are for wave functions with a
+  strong short-range repulsion, and should not be used with HFB densities.
+- The contact term is cd*i*(sigma1 x sigma2)*(tau1 x tau2)_-/i times a gaussian. For the spin-dipole operators, both nucleons couple to
+  the leptons with the weight 1/2 in this term.
+- Other regulators can be added in `setup_gaussians` (pnfam_extfield_2bc_fast.f90), as long as they depend only on the momentum
+  transfer: the regulated Y0 must be a sum of gaussians. A regulator that depends on the relative momentum of
+  the nucleons (non-local) needs a different method and is not available.
+- .tbc files contain the regulator. A file with a different regulator is not used, and every pnFAM run would then calculate the two-body
+  current again. Delete the .tbc files if you change the regulator for an existing HFB solution. New values of c3, c4 and cd do not need a new file.
+- Programs from before this change ignore these parameters without a message. The header of the output shows the regulator.
+- With `debug` = 1, 2 or 3 (older algorithms) there is no regulator.
+
+Gamma and Delta with the regulator were compared with an independent reconstruction in small bases (39 cases: all operators and K, beta-
+and beta+, odd N, odd Z, odd-odd, T > 0) and agree to about 1e-14. For a large cutoff the results without a regulator are recovered.
+
+Vector current and axial charge
+-------------------------------
+
+The full two-body currents for P and PS0 are in pnfam_extfield_2bc_fast.f90. The operators are the
+pion-exchange terms of Park et al., PRC 67, 055206 (2003), Eq. 23, at q=0, with r = r1-r2:
+
+    V  = -gA^2/(4 Fpi^2) (tau1 x tau2)_- r (sigma1.grad)(sigma2.grad) Y0
+    A0 = -gA  /(4 Fpi^2) (tau1 x tau2)_- (sigma1+sigma2).grad Y0
+
+- V is the published expression, only written differently. It is equal to i[V_pi, sum_i tau_-(i) r_i],
+  as required by current conservation.
+- A0 has the opposite sign of the published Eq. 23. This sign follows from the momentum space
+  expressions in the same paper (Eqs. B2 to B5), and it enhances the one-body axial charge.
+- They contain no low-energy constants, only gA, Fpi and the pion mass. The terms proportional to
+  the momentum transfer q are neglected, as for GT.
+- Y0 is the same sum of gaussians as for GT. In symmetric nuclear matter this changes the result by
+  about 1 % (axial charge) and 5 % (vector) compared to the exact Yukawa function.
+
+The isospin operator tau1 x tau2 needs one spectator, so there is a direct term proportional to the
+difference of the neutron and proton densities (for PS0; it is zero for P because of time-reversal
+symmetry), an exchange term with the sum of the densities, and the pairing fields.
+
+The method is the same as for GT, see "Momentum space method" below. It takes seconds, so the fields
+are calculated in every run, also for the cross terms, and there are no .tbc files.
+
+Gamma, Delta, F20 and F02 were compared with an independent brute-force calculation in small bases
+(beta-/beta+, K = 0,+-1, odd N, T > 0): they agree to about 1e-13. The cross terms PS0xRS0 and RS0xPS0
+(PxR and RxP, ...) of different runs agree, and in spherical nuclei K = 0 and K = 1 are equal.
+
+Comparison with the approximations: two-body part of the 2-quasiparticle amplitudes below 12 MeV
+relative to the one-body part (K = 0), before the residual interaction:
+
+    nucleus, shells   operator   Fermi gas (1)   DME (2)   Full, Gamma   Full, Gamma+Delta
+    150Sn, 10         P            +0.246        +0.097      +0.169          +0.186
+    150Sn, 16         P            +0.246        +0.096      +0.168          +0.188
+    268Cf, 16         P            +0.248        +0.097      +0.178          +0.182
+    150Sn, 10         PS0          +0.685        +0.393      +0.566          +0.565
+    150Sn, 16         PS0          +0.681        +0.390      +0.559          +0.557
+    268Cf, 16         PS0          +0.687        +0.394      +0.564          +0.557
+
+- The Fermi gas version of P had the wrong sign until December 29, 2026, so older results with 4th
+  digit = 1 have a reduction of P instead of an enhancement. In symmetric nuclear matter both Fermi gas
+  versions are equal to the full current, for a nucleon with the momentum P set in the code.
+- The DME is smaller because it uses j0(kF r) for the transition density. For operators that are
+  linear in the momentum, the full current gives 3 j1(kF r)/(kF r) for a nucleon at the Fermi surface.
+
+The full axial charge is not a local operator, so the PS0 transition density (transition_density_0m)
+contains only the one-body part (there is a warning in the output).
+
+Spin-dipole operators
+---------------------
+
+RS0, RS1 and RS2 (and RS0I, RS1I) are the first-order terms of exp(-iq.r) times the Gamow-Teller
+operator, so they get a two-body part from the same axial current. At finite q, each term of the two-body
+current has the factor exp(-iq.r_i), where i is the nucleon that couples to the leptons (Park et al., Eq. A5;
+the other nucleon only absorbs the pion). With GT = GT(1) + GT(2) split up in this way,
+
+    [r sigma]_JK  ->  [r sigma]_JK - [r1 GT(1)]_JK - [r2 GT(2)]_JK
+
+- GT(1) has the terms with tau2 (sigma2.grad), (sigma1 x grad)(sigma2.grad) and k1 (sigma2.grad). In the c3 term, the
+  nucleon that couples to the leptons is not the one that changes its charge.
+- It is not enough to multiply the Gamow-Teller field by r: the nucleon i can be the one that is
+  contracted with the density. (In the exchange term, r_i differs from the center of the pair by half the
+  distance.)
+- The minus sign is the relative sign of the one-body operator -sigma*tau and the two-body part of GT.
+- The contact term is a factor of the one-body operator, like for GT, and has a pairing field.
+- RS0I and RS1I have the factor I(r_i) at the same nucleon. It is applied as a matrix in the oscillator basis.
+  For 150Sn with 10 shells, this has an error of about 1e-4 in the low-energy amplitudes.
+
+The current also has a term that is proportional to q itself, with the constant c6 (= 5.83, the same value as in
+the spin-current option of GT):
+
+    RS1  ->  RS1 - sqrt(6) (1+c6)/4 * 1/(2 M Fpi^2) * (tau1 x tau2)_-/i * [sigma1_K (sigma2.grad) + sigma2_K (sigma1.grad)] Y0
+
+It has the same order in q as the others, but it is not part of the Gamow-Teller current at q = 0. It only contributes
+to J = 1. 6th digit = 5 includes it, 4 does not. For RS1I, the derivative of I(r) is neglected in this term. The pion-pole terms
+are left out, like in the one-body operators.
+
+The effect relative to the one-body operators, for 2-quasiparticle amplitudes below 12 MeV (150Sn, 10 shells,
+c3 = -3.1962, c4 = 3.1962, cD = 0, before the residual interaction):
+
+    operator   SNM (1)   DME (3)   Full: exchange   direct    Gamma    Gamma+Delta
+    GT                   -0.234        -0.238       +0.049    -0.189     -0.193
+    RS0        -0.074    -0.104        -0.091       +0.056    -0.035     -0.044
+    RS1, K=0   -0.115    -0.153        -0.152        0.000    -0.152     -0.162
+    RS2, K=0   -0.152    -0.197        -0.194       +0.072    -0.123     -0.128
+
+The DME agrees with the exchange part of the full current to about 0.01. It has no direct term, which is the
+reason for the differences in RS0 and RS2.
+
+All fields were compared with an independent brute-force calculation in small bases (26 cases: beta-/beta+, all K, contact
+and P terms, c6, odd N, T > 0): they agree to about 1e-13. Cross terms from different runs agree, and in spherical
+48Ca the strengths for K = 0, 1, 2 are equal.
+
+RS0 (RS1) and RS0I (RS1I) are calculated together, and only once per run. With 16 shells (150Sn) and 1 thread, this
+takes 17 s for J = 0, 13 s for J = 1 and 12 s for J = 2.
+
+Before December 29, 2026, the contact term was wrong if the 6th digit was 3 (DME) and cD was not zero, because the
+density was not set. Results with cD = 0 were not affected.
 
 Implementation Overview
 -----------------------
@@ -73,6 +210,34 @@ desribes how two-body matrix elements of Gaussians can be computed in the axial 
 analytic functions of the HO quantum numbers. Derivatives of Yukawas are treated by integrating
 by parts to act the derivatives on the HO wavefunctions. These in turn can be expressed as sums
 of other HO wavefunctions, allowing the use of the analytic matrix element expressions everywhere.
+
+### Momentum space method (default since December 29, 2026)
+This is implemented in pnfam_extfield_2bc_fast.f90 for GT (with the momentum terms), P, PS0 and the spin-dipole operators.
+A gaussian of r1-r2 is separable in momentum space: exp(iq(r1-r2)) is one factor for each nucleon.
+
+    <ij|G|kl> = sum_q w_q F_ik(q) F_jl(-q)       F_ik(q) = <i|exp(iqr)|k>
+
+- F is known analytically for oscillator functions (Laguerre polynomials). Because the integrand is
+  a polynomial times a gaussian, the integral is exact with about one point per oscillator shell, separately
+  for z and for the perpendicular direction.
+- Derivatives of the gaussian are powers of q. Positions and momenta of a nucleon change F_ik into a few F with i+-1 or k+-1.
+- For given spins of all four states, only a few terms contribute. They are listed in `spin_terms`, which is
+  all that has to be added for a new operator of this type.
+- The densities are contracted with the z part first and then with the radial part. Both steps are
+  matrix products (dgemm), and nothing is calculated again for each pair of z quantum numbers.
+
+| 1 K component | Before | Now, 1 thread |
+|---|---|---|
+| 150Sn, 10 shells, Gamma+Delta | 39 s, 1 thread | 1.4 s or less |
+| 150Sn, 16 shells, Gamma | 0.93 min, 20 threads | 2.6 s |
+| 268Cf, 16 shells, Gamma+Delta, with P terms | 1.2 to 1.4 min, 16 threads | 7 s |
+
+The whole pnFAM process used 0.5 GB for the last case (4 threads). The table of the older method alone has 4.5 to
+8 GB. The .tbc files of the last two cases agree with the ones from the older method to 2e-15 (largest values
+about 0.1), and so do Gamma, Delta, F20 and F02 in 21 small cases (beta-/beta+, K = 0,+-1, with and without P
+terms, odd N, T > 0). The result does not depend on the number of threads.
+
+The next two sections and the summary describe the older method (`debug` = 1).
 
 ### Cartesian Expansion
 The z-component of Gaussian matrix elements is simplest, because it involves 1D cartesian HO
@@ -120,7 +285,10 @@ Several modules were added to explicitly handle the two-body current:
 - pnfam_spatial_mtxels.f90
 - pnfam_type_extfield_2bc.f90
 - pnfam_extfield_2bc.f90
+- pnfam_extfield_2bc_fast.f90
 
+pnfam_extfield_2bc_fast.f90 calculates the finite-range fields of all operators with the momentum space
+method. The others contain the older method for GT, and the contact term of the pairing field:
 pnfam_spatial_mtxels.f90 contains the methods for computing two body matrix elements
 of gaussians and derivatives of gaussians. pnfam_type_extfield_2bc.f90 contains methods
 to compute and store two-body matrix elements of the current operator. pnfam_extfield_2bc.f90
@@ -132,27 +300,26 @@ on the mode. pnFAM is then run as usual using the resulting external field matri
 
 Storage
 ------------------------
-The contraction of the two-body current with the density matrices is extremely expensive.
-Presently, highly parallelized calculations using OpenMP for the for-loops takes about
-1.5-2.5 hours for a 16 shell calculation (per K-component). Since the resources needed for
-the external field computation are no longer negligible, the contracted two-body external field
-is stored in a file with extension .tbc. Future calculations for the same nucleus can skip the
-computation by reading from this file.
+The contracted two-body external field of GT is stored in a file with extension .tbc. Future
+calculations for the same nucleus can skip the computation by reading from this file. This was necessary
+when the calculation took hours. Now it only saves some seconds per run, and it does not matter much if
+a file is missing. The format has not changed, and existing files can still be used.
 
 The contact part of the two-body current is exactly proportional to the density times the usual
 gamow-teller operator, and can be computed cheaply using the one-body external field routines.
 Therefore, to provide the most flexibility, only the finite-range part of the current is calculated
-in pnfam_extfield_2bc.f90 and stored in the .tbc file (c3, c4 and P terms). The contact term is 
+and stored in the .tbc file (c3, c4 and P terms). The contact term is 
 re-computed using the one-body routine every execution.
 
 The finite range mean field matrix is split into 6 pieces: a c3, c4, and P piece for direct
 and exchange. They are stored with the LECs stripped off, such that when the .tbc file is read
-any new set of LECs from the namelist can be applied.
+any new set of LECs from the namelist can be applied. (Files made with c3 = 0 or
+c4 = -1/4 before December 29, 2026 contain NaN and should be deleted.)
 
 If the pairing field is requested, the c3, c4 (and P) pieces of Delta(+) and Delta(-) are added
 to the file. A file with the pairing field can also be used for calculations without it. A file
 without the pairing field cannot be used for calculations with it: every pnFAM run would then
-calculate the two-body current again, so make new .tbc files first when changing the mode.
+calculate the two-body current again.
 
 P terms (two_body_current_usep)
 ------------------------
@@ -186,11 +353,10 @@ itself an effective one body operator). So far we have implemented the following
 
 Parallelization
 -----------------------
-The openMP computation of the full FAM 2BC requires openMP to run in a reasonable time scale.
-For a slurm scheduler, pnFAM should be run with 1 MPI task and many openMP threads for that task.
-Avoiding multi-threading should provide optimal performance. As the number of oscillator shells
-becomes large, the openMP stack size must be increased to avoid segmentation faults. An example
-of slurm settings for a 16 shell calculation is given below:
+The full FAM 2BC uses openMP, but it no longer needs many threads: the settings for the FAM energy points
+(see README_performance.md) are fine. As the number of oscillator shells becomes large, the openMP stack
+size must be increased to avoid segmentation faults. The slurm settings below were used for a 16 shell
+calculation with the older method:
 """
 #!/bin/bash
 #SBATCH -p example_queue
